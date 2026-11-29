@@ -143,10 +143,9 @@ class Action(BaseAction):
     :param cancel_method: Called by `halt()` to preempt a run in flight, for an
         action that can be told to stop, such as an arm motion. Activates
         monitoring
-    :param on_fail: What happens once the action has failed, one of "abort",
-        "skip" or "fallback". A `Routine` reads all three for its steps, once
-        their retries are spent. An event the Monitor runs reads "fallback"
-        for its actions that are not monitored
+    :param on_fail: What happens once the action has failed and its retries are
+        spent, one of "abort", "skip" or "fallback". A `Routine` reads all
+        three for its steps. An event reads "fallback" for its actions
     :param fallback: The recovery action run when `on_fail="fallback"`
     :param name: Name this action is known by, defaulting to the method name.
         This is what a routine's cursor reports
@@ -252,7 +251,7 @@ class Action(BaseAction):
         self._retry_delay = retry_delay
         self._cancel_method = cancel_method
 
-        # Read by a Routine, and by an event that the Monitor runs
+        # Read by a Routine, and by an event for its actions
         self.on_fail = on_fail
         self.fallback = self.coerce(fallback, f"The fallback of '{self.action_name}'")
 

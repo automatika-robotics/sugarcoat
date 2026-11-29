@@ -1396,17 +1396,29 @@ class Launcher:
                         "names identify a routine in its cursor topic and to the "
                         "control actions, so they must be unique"
                     )
-        known_components = [component.node_name for component in self._components]
         # Every action the routine can run, not only its steps: a fallback or a
         # terminal action reaching a component the Monitor cannot call fails the
         # same way, at the worst possible moment
-        for action in routine.actions():
+        self.__verify_reachable(routine.actions(), f"routine '{routine.name}'")
+
+    def __verify_reachable(self, actions: List[Action], owner_name: str) -> None:
+        """Check that the Monitor can reach the actions it is given to run.
+
+        :param actions: The actions the Monitor will dispatch
+        :type actions: List[Action]
+        :param owner_name: What they belong to, as the error names it
+        :type owner_name: str
+        :raises InvalidAction: If an action targets an unknown component, or
+            carries an argument that cannot be sent to it
+        """
+        known_components = [component.node_name for component in self._components]
+        for action in actions:
             owner = action.parent_component
             if not owner:
                 continue
             if owner not in known_components:
                 raise InvalidAction(
-                    f"Action '{action.action_name}' of routine '{routine.name}' targets "
+                    f"Action '{action.action_name}' of {owner_name} targets "
                     f"component '{owner}', which is unknown or not added to the Launcher"
                 )
             # The Monitor dispatches the action over its component's own
@@ -1414,7 +1426,7 @@ class Launcher:
             # irrelevant, and what makes the arguments have to survive JSON
             reason = unroutable_arguments(action)
             if reason:
-                raise InvalidAction(f"In routine '{routine.name}': {reason}")
+                raise InvalidAction(f"In {owner_name}: {reason}")
 
     def __warn_about_unregistered_ui_routines(self) -> None:
         """Say so when the UI is given the name of a routine nothing registers.
@@ -1487,8 +1499,20 @@ class Launcher:
                         event, action, bridge_events_per_target
                     )
                     continue
-                # Check if it is a component action:
-                if isinstance(action, Action) and action.component_action:
+                # An action with a fallback is run by the Monitor
+                # TODO: Let a component run its own action when it has a
+                # fallback, and only send the fallback through the Monitor
+                has_fallback = (
+                    isinstance(action, Action)
+                    and action.on_fail == "fallback"
+                    and not action._is_lifecycle_action
+                )
+                # Check if it is a component action
+                if (
+                    isinstance(action, Action)
+                    and action.component_action
+                    and not has_fallback
+                ):
                     action_object = action.executable.__self__
                     if components_list.count(action_object) <= 0:
                         raise InvalidAction(
@@ -1509,12 +1533,15 @@ class Launcher:
                 elif isinstance(action, Action) and action._is_monitor_action:
                     # Action to execute through the monitor
                     self.__update_dict_list(self._monitor_events_actions, event, action)
-                elif isinstance(action, Action) and action.is_monitored:
+                elif isinstance(action, Action) and (action.is_monitored or has_fallback):
                     # A monitored recipe method would otherwise run in the launch
                     # context, where its return value is discarded and a blocking
                     # watch would stall the launch loop. The Monitor runs it on its
                     # own thread instead, which is what the launch context does
                     # anyway (the LaunchContext handed to an OpaqueFunction is unused)
+                    self.__verify_reachable(
+                        [a for a in (action, action.fallback) if a], f"event '{event}'"
+                    )
                     self.__update_dict_list(self._monitor_events_actions, event, action)
                 elif isinstance(action, Routine):
                     # A routine spans components, so no component can host it.
@@ -1549,9 +1576,17 @@ class Launcher:
         """
         from std_msgs.msg import Bool
 
+        # An action with a fallback is run by the Monitor
+        has_fallback = (
+            isinstance(action, Action)
+            and action.on_fail == "fallback"
+            and not action._is_lifecycle_action
+        )
         # condition_owner is always the Recipe (Launcher/Monitor)
         consequence_owner: Optional[str] = (
-            action.parent_component if isinstance(action, Action) else None
+            action.parent_component
+            if isinstance(action, Action) and not has_fallback
+            else None
         )
 
         # Case 1: Recipe-level condition + non-component consequence.
@@ -1566,10 +1601,13 @@ class Launcher:
             if isinstance(action, Action) and action._is_monitor_action:
                 # Action to execute through the monitor
                 self.__update_dict_list(self._monitor_events_actions, event, action)
-            elif isinstance(action, Action) and action.is_monitored:
+            elif isinstance(action, Action) and (action.is_monitored or has_fallback):
                 # Runs in the Monitor rather than the launch context, so its
                 # return value stays visible and a blocking watch cannot stall
                 # the launch loop
+                self.__verify_reachable(
+                    [a for a in (action, action.fallback) if a], f"event '{event}'"
+                )
                 self.__update_dict_list(self._monitor_events_actions, event, action)
             elif isinstance(action, Routine):
                 # Hosted by the Monitor, which is the only node that can reach
