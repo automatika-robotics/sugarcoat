@@ -6,6 +6,7 @@ import launch_testing
 import launch_testing.actions
 import launch_testing.markers
 import pytest
+import rclpy
 
 from typing import Tuple
 
@@ -14,6 +15,7 @@ from automatika_ros_sugar.msg import ComponentStatus
 from ros_sugar.core import Event
 from ros_sugar.io import Topic
 from ros_sugar.core import BaseComponent, ComponentFallbacks, Fallback
+from ros_sugar.core.monitor import Monitor
 from ros_sugar import Launcher
 from ros_sugar.utils import ActionReturnType, component_action, component_fallback
 from ros_sugar.actions import Action, publish_message
@@ -523,6 +525,142 @@ class TestEventActionDispatch(unittest.TestCase):
 
         assert calls == [1]
         assert not event.under_processing
+
+
+class TestEventActionFallback(unittest.TestCase):
+    """An event runs the fallback of an action that failed, as a routine does
+    for a step"""
+
+    @staticmethod
+    def _recording(calls: list, name: str, succeeds: bool = True):
+        def act(**_) -> ActionReturnType:
+            calls.append(name)
+            return succeeds, name
+
+        return act
+
+    def _fire(self, *actions) -> Event:
+        event = _event_on("trigger")
+        event.register_actions(list(actions))
+        event.under_processing = True
+        event._async_action_wrapper({})
+        return event
+
+    def test_the_fallback_of_a_failed_action_is_run_next(self):
+        calls = []
+        send = Action(
+            self._recording(calls, "send", succeeds=False),
+            on_fail="fallback",
+            fallback=Action(self._recording(calls, "say so")),
+        )
+
+        event = self._fire(send, Action(self._recording(calls, "other")))
+
+        assert calls == ["send", "say so", "other"]
+        assert not event.under_processing
+
+    def test_an_action_that_worked_does_not_run_its_fallback(self):
+        calls = []
+        send = Action(
+            self._recording(calls, "send"),
+            on_fail="fallback",
+            fallback=Action(self._recording(calls, "say so")),
+        )
+
+        self._fire(send)
+
+        assert calls == ["send"]
+
+    def test_a_fallback_is_only_run_when_the_policy_says_so(self):
+        """Declared without on_fail='fallback', it never runs, here as in a
+        routine"""
+        calls = []
+        send = Action(
+            self._recording(calls, "send", succeeds=False),
+            fallback=Action(self._recording(calls, "say so")),
+        )
+
+        self._fire(send)
+
+        assert calls == ["send"]
+
+    def test_the_fallback_of_a_fallback_is_not_run(self):
+        calls = []
+        say = Action(
+            self._recording(calls, "say so", succeeds=False),
+            on_fail="fallback",
+            fallback=Action(self._recording(calls, "give up")),
+        )
+        send = Action(
+            self._recording(calls, "send", succeeds=False),
+            on_fail="fallback",
+            fallback=say,
+        )
+
+        event = self._fire(send)
+
+        assert calls == ["send", "say so"]
+        assert not event.under_processing
+
+    def test_a_monitored_fallback_does_not_park_the_event_worker(self):
+        release = threadingEvent()
+        slow = Action(
+            lambda **_: (release.wait(10.0), "done")[1] and (True, "done"),
+            timeout=30.0,
+        )
+        send = Action(
+            lambda **_: (False, "the server is busy"),
+            on_fail="fallback",
+            fallback=slow,
+        )
+
+        started = time.time()
+        event = self._fire(send)
+        handed_back = time.time() - started
+
+        assert handed_back < 1.0, f"the worker was held for {handed_back:.2f}s"
+        assert event.under_processing and slow.running
+
+        release.set()
+        deadline = time.time() + 10.0
+        while event.under_processing and time.time() < deadline:
+            time.sleep(0.02)
+        assert not event.under_processing, "the event never came back"
+
+    def test_the_monitor_calls_a_component_fallback_over_its_component(self):
+        """The Monitor runs the event's action, and its fallback with it. A
+        fallback that is a component's method runs in that component"""
+        # A node needs the context, which only the launch of this module starts
+        if not rclpy.ok():
+            rclpy.init()
+        speaker = ChildComponent(component_name="fallback_speaker")
+        send = Action(
+            lambda **_: (False, "the server is busy"),
+            on_fail="fallback",
+            fallback=Action(speaker.test_action),
+        )
+        event = _event_on("fallback_trigger")
+        monitor = Monitor(
+            components_names=["fallback_speaker"],
+            events_actions={event: [send]},
+            component_name="fallback_monitor",
+        )
+        monitor.rclpy_init_node()
+        called = []
+
+        def call(owner, name, kwargs, timeout=None) -> ActionReturnType:
+            called.append((owner, name))
+            return True, "said"
+
+        monitor._Monitor__call_component_method = call
+        try:
+            monitor._activate_event_monitoring()
+            event.under_processing = True
+            event._async_action_wrapper({})
+
+            assert called == [("fallback_speaker", "test_action")]
+        finally:
+            monitor.destroy_node()
 
 
 class TestComponentEventLocking(unittest.TestCase):

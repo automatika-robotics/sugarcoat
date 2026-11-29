@@ -557,6 +557,20 @@ class Event:
                             f"Action '{action.action_name}' failed for event "
                             f"'{self}': {message}"
                         )
+                        # Actions fallback stands in for it and is run next
+                        fallback = getattr(action, "fallback", None)
+                        if fallback and getattr(action, "on_fail", None) == "fallback":
+                            if fallback.is_monitored:
+                                # Started below, without parking this worker
+                                monitored.append(fallback)
+                            else:
+                                recovered, why = fallback(topics=global_topic_cache)
+                                if not recovered:
+                                    logger.error(
+                                        f"Fallback '{fallback.action_name}' of "
+                                        f"action '{action.action_name}' failed "
+                                        f"for event '{self}': {why}"
+                                    )
 
             # Handle the blocking delay inside the thread (so main loop isn't blocked)
             if self._keep_event_delay > 0:
