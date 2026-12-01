@@ -14,6 +14,8 @@ The flow:
 2. The Launcher serializes the registrations and passes them to the UI node.
 3. The UI node deserializes and loads them at runtime.
 
+A package can extend the UI in two more ways, registered the same way: [routes of its own in the API](#adding-routes-to-the-api) and [static files for the page](#adding-static-files-to-the-browser-ui).
+
 ## Step 1: Write Element Functions
 
 ### Output Elements
@@ -190,6 +192,56 @@ UI_EXTENSIONS["my_package"] = augment_ui
 ```
 
 No further configuration is needed — the Launcher picks up the extension automatically when the package is imported.
+
+## Adding Routes to the API
+
+A package can add routes of its own to the UI node's API, such as a WebSocket for something its components do that the generic routes do not cover. Register a function in `UI_ROUTES`, beside `UI_EXTENSIONS`. The function is called once in the UI node's process with the UI node, and returns Starlette routes:
+
+```python
+# my_package/ui_routes.py
+from starlette.responses import JSONResponse
+from starlette.routing import Route, WebSocketRoute
+
+
+def routes(ui_node):
+    async def status(request):
+        return JSONResponse({"outputs": [topic.name for topic in ui_node.in_topics]})
+
+    async def talk(websocket):
+        await websocket.accept()
+        ...
+
+    return [Route("/status", status, methods=["GET"]), WebSocketRoute("/talk", talk)]
+```
+
+```python
+# my_package/ros.py (or __init__.py)
+from ros_sugar import UI_ROUTES
+from .ui_routes import routes
+
+UI_ROUTES["my_package"] = routes
+```
+
+- The routes are served under the package's name: `/status` above is reached at `/api/my_package/status`. The name may hold letters, digits, `_` and `-`.
+- They are under the same guards as the routes of the API itself: the same-origin check, the API keys and the session of the robot's own page. A WebSocket counts as a command, so it needs a key with the `command` scope.
+- They are served with `enable_ui(serve_browser=False)` too, as they are part of the API.
+- The function has to be at the top level of an importable module, as the Launcher passes its path to the UI node. If it cannot be imported or raises, an error is logged and the package's routes are left out; the rest of the API is served.
+
+## Adding Static Files to the Browser UI
+
+A package can also give the browser UI static files, such as a script for one of its elements. Register a folder and the names of the scripts in it that the page loads in `UI_STATIC`:
+
+```python
+# my_package/ros.py (or __init__.py)
+from pathlib import Path
+from ros_sugar import UI_STATIC
+
+UI_STATIC["my_package"] = (Path(__file__).parent / "static", ["talk.js"])
+```
+
+- The folder is served under `/ext/my_package/`, and each named script is added to the head of the page.
+- The other files of the folder can be fetched from that address, such as a module one of the scripts loads. Nothing outside the folder is served.
+- Static files are only served with the browser UI.
 
 ## What the API Serves
 

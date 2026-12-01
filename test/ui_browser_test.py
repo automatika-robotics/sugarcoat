@@ -439,6 +439,42 @@ def test_the_page_serves_no_file_outside_its_static_folder(tmp_path, monkeypatch
         assert "not for the network" not in response.text
 
 
+def test_a_derived_package_adds_static_files_and_scripts(tmp_path, monkeypatch):
+    """The page loads the scripts a package names, and the other files of its
+    folder can be fetched, such as a module one of the scripts loads"""
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.browser import build_browser_app
+
+    monkeypatch.chdir(tmp_path)  # FastHTML writes its session key to the cwd
+    folder = tmp_path / "package_static"
+    folder.mkdir()
+    (folder / "talk.js").write_text("// talk")
+    (folder / "worklet.js").write_text("// worklet")
+    (tmp_path / "secret.js").write_text("// not for the network")
+    static = [("my_package", str(folder), ["talk.js"])]
+    client = TestClient(build_browser_app(_BrowserNode([]), additional_static=static))
+
+    page = client.get("/").text
+    assert 'src="ext/my_package/talk.js"' in page
+    assert "worklet.js" not in page
+    assert client.get("/ext/my_package/talk.js").text == "// talk"
+    assert client.get("/ext/my_package/worklet.js").text == "// worklet"
+    # beside the files of the UI itself
+    assert client.get("/custom.css").status_code == 200
+    # and nothing from outside the package's folder
+    for path in (
+        "/ext/my_package/%2E%2E/secret.js",
+        "/ext/my_package/..%2Fsecret.js",
+        "/ext/another_package/talk.js",
+    ):
+        response = client.get(path)
+        assert response.status_code == 404, path
+        assert "not for the network" not in response.text
+
+
 def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
     """The browser front end serves copies of the files FastHTML and MonsterUI
     load from CDNs. Their Python code generates markup for those exact files, so

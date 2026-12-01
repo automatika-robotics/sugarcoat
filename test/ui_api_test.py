@@ -317,6 +317,9 @@ class _ApiNode:
             def warning(self, message):
                 node.logged.append(("warning", message))
 
+            def error(self, message):
+                node.logged.append(("error", message))
+
         return _Logger()
 
 
@@ -2255,3 +2258,166 @@ def test_enable_ui_takes_each_routine_once_as_a_routine_or_a_name():
         launcher.enable_ui(routines=[42], serve_browser=False)
     with pytest.raises(ValueError, match="given to the UI twice"):
         launcher.enable_ui(routines=["patrol", "patrol"], serve_browser=False)
+
+
+# ---------------------------------------------------------------------------
+# Routes and static files of derived packages
+# ---------------------------------------------------------------------------
+def _package_routes(node):
+    """The routes a derived package adds: one to read and one to talk on"""
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route, WebSocketRoute
+
+    async def hello(request):
+        return JSONResponse({"outputs": [topic.name for topic in node.in_topics]})
+
+    async def echo(websocket):
+        await websocket.accept()
+        await websocket.send_text(await websocket.receive_text())
+        await websocket.close()
+
+    return [Route("/hello", hello, methods=["GET"]), WebSocketRoute("/echo", echo)]
+
+
+def _routes_that_fail(node):
+    raise RuntimeError("no routes today")
+
+
+def test_a_derived_package_adds_routes_under_its_own_name():
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.api import build_api_app
+
+    routes = [("my_package", f"{__name__}._package_routes")]
+    client = TestClient(build_api_app(_ApiNode(), additional_routes=routes))
+
+    # the function is given the UI node
+    assert client.get("/api/my_package/hello").json() == {
+        "outputs": ["odom", "map", "plan"]
+    }
+    with client.websocket_connect("/api/my_package/echo") as ws:
+        ws.send_text("hi")
+        assert ws.receive_text() == "hi"
+    # beside the routes of the API itself
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/hello").status_code == 404
+
+
+def test_the_routes_of_a_derived_package_need_a_key_with_the_scope(tmp_path):
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from ros_sugar.ui_node.api import build_api_app
+    from ros_sugar.ui_node.security import ApiKeys
+
+    keys = ApiKeys(tmp_path)
+    _, command_key = keys.create("mission-control", ["read", "command"])
+    _, read_key = keys.create("dashboard", ["read"])
+    routes = [("my_package", f"{__name__}._package_routes")]
+    app = build_api_app(_ApiNode(), keys=keys, additional_routes=routes)
+    client = TestClient(app, base_url="https://testserver")
+    as_reader = {"Authorization": f"Bearer {read_key}"}
+    as_commander = {"Authorization": f"Bearer {command_key}"}
+
+    assert client.get("/api/my_package/hello").status_code == 401
+    assert client.get("/api/my_package/hello", headers=as_reader).status_code == 200
+    # a websocket that is not one of the read streams is a command
+    with client.websocket_connect("/api/my_package/echo", headers=as_reader) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.send_text("hi")
+            ws.receive_text()
+    assert closed.value.code == 1008
+    with client.websocket_connect("/api/my_package/echo", headers=as_commander) as ws:
+        ws.send_text("hi")
+        assert ws.receive_text() == "hi"
+
+
+def test_another_site_cannot_open_a_websocket_of_a_derived_package():
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from ros_sugar.ui_node.api import build_api_app
+
+    routes = [("my_package", f"{__name__}._package_routes")]
+    client = TestClient(build_api_app(_ApiNode(), additional_routes=routes))
+
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect(
+            "/api/my_package/echo", headers={"Origin": "http://evil.example"}
+        ) as ws:
+            ws.send_text("hi")
+            ws.receive_text()
+    assert closed.value.code == 1008
+
+
+def test_routes_that_cannot_be_built_are_left_out_and_logged():
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.api import build_api_app
+
+    node = _ApiNode()
+    routes = [
+        ("broken", f"{__name__}._routes_that_fail"),
+        ("missing", "no_such_module.routes"),
+        ("my_package", f"{__name__}._package_routes"),
+    ]
+    client = TestClient(build_api_app(node, additional_routes=routes))
+
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/my_package/hello").status_code == 200
+    assert client.get("/api/broken/hello").status_code == 404
+    errors = [message for level, message in node.logged if level == "error"]
+    assert len(errors) == 2
+    assert "'broken'" in errors[0] and "no routes today" in errors[0]
+    assert "'missing'" in errors[1]
+
+
+def test_enable_ui_hands_the_routes_of_derived_packages_to_the_ui(monkeypatch):
+    import ros_sugar.launch.launcher as launcher_module
+    from ros_sugar import Launcher
+
+    monkeypatch.setattr(launcher_module, "UI_ROUTES", {"my_package": _package_routes})
+    monkeypatch.setattr(
+        launcher_module, "UI_STATIC", {"my_package": ("/opt/static", ["talk.js"])}
+    )
+    launcher = Launcher()
+    launcher.enable_ui(serve_browser=False)
+
+    assert launcher._ui_routes == [("my_package", f"{__name__}._package_routes")]
+    # static files are for the browser, which is not served here
+    assert launcher._ui_static == []
+
+
+def test_enable_ui_hands_the_static_files_of_derived_packages_to_the_browser(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    import ros_sugar.launch.launcher as launcher_module
+    from ros_sugar import Launcher
+
+    monkeypatch.setattr(launcher_module, "UI_ROUTES", {})
+    monkeypatch.setattr(
+        launcher_module, "UI_STATIC", {"my_package": (tmp_path, ("talk.js",))}
+    )
+    launcher = Launcher()
+    launcher.enable_ui()
+
+    assert launcher._ui_static == [("my_package", str(tmp_path), ["talk.js"])]
+
+
+def test_enable_ui_refuses_a_package_name_that_cannot_be_part_of_an_address(
+    monkeypatch,
+):
+    import ros_sugar.launch.launcher as launcher_module
+    from ros_sugar import Launcher
+
+    monkeypatch.setattr(launcher_module, "UI_ROUTES", {"my/package": _package_routes})
+    monkeypatch.setattr(launcher_module, "UI_STATIC", {})
+
+    with pytest.raises(ValueError, match="my/package"):
+        Launcher().enable_ui(serve_browser=False)

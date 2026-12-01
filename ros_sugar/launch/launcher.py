@@ -3,6 +3,7 @@
 from __future__ import annotations
 import os
 import inspect
+import re
 import sys
 import json
 from typing import (
@@ -121,7 +122,12 @@ def _check_ros_executable(package: str, executable: str) -> None:
         )
 
 
+# Additional UI elements a derived package adds to the web UI
 UI_EXTENSIONS = {}
+# Routes a derived package adds to the API of the UI node
+UI_ROUTES = {}
+# Static files a derived package adds to the browser UI
+UI_STATIC = {}
 
 
 class Launcher:
@@ -545,6 +551,25 @@ class Launcher:
                     f"{key.__module__}.{key.__qualname__}",
                     f"{element.__module__}.{element.__qualname__}",
                 ))
+
+        # The routes of derived packages, as the path of the function that
+        # builds them
+        self._ui_routes = [
+            (name, f"{builder.__module__}.{builder.__qualname__}")
+            for name, builder in UI_ROUTES.items()
+        ]
+        # The static files of derived packages, only if browser UI is enabled
+        self._ui_static = [
+            (name, str(folder), list(scripts))
+            for name, (folder, scripts) in (UI_STATIC if serve_browser else {}).items()
+        ]
+        # A package's name is part of the address of its routes and files
+        for name, *_ in self._ui_routes + self._ui_static:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError(
+                    f"'{name}' cannot name a package in UI_ROUTES or UI_STATIC: "
+                    "use letters, digits, '_' and '-' only"
+                )
 
         routine_names = self._ui_routine_names(routines or [])
         self._ui_routines = [r for r in routines or [] if isinstance(r, Routine)]
@@ -2073,6 +2098,10 @@ class Launcher:
             json.dumps(self._ui_output_elements),
             "--ui_task_elements",
             json.dumps(self._ui_task_elements),
+            "--ui_routes",
+            json.dumps(self._ui_routes),
+            "--ui_static",
+            json.dumps(self._ui_static),
             "--ui_service_clients",
             ui_node._client_inputs_json,
             "--system_info",

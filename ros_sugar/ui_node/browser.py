@@ -184,6 +184,7 @@ def build_browser_app(
     additional_input_elements=None,
     additional_output_elements=None,
     additional_task_elements=None,
+    additional_static=None,
     system_info=None,
     session_key=None,
 ):
@@ -193,6 +194,8 @@ def build_browser_app(
     :param additional_input_elements: UI input elements from derived packages.
     :param additional_output_elements: UI output elements from derived packages.
     :param additional_task_elements: Task cards from derived packages, by action type.
+    :param additional_static: Static files from derived packages: each as the
+        package's name, a folder and the names of the scripts in it the page loads.
     :param system_info: System metadata for the visualization page.
     :param session_key: Secret signing the session of a secure UI, sent over
         HTTPS only. None uses FastHTML's key file in the working directory.
@@ -217,6 +220,7 @@ def build_browser_app(
         additional_input_elements=additional_input_elements,  # Additional UI input elements from derived packages
         additional_output_elements=additional_output_elements,  # Additional UI output elements from derived packages
         additional_task_elements=additional_task_elements,  # Task cards for the action types a derived package owns
+        additional_static=additional_static,  # Static files of derived packages
         hide_settings_panel=ros_node_config.hide_settings,
         system_info=system_info,
         session_key=session_key,

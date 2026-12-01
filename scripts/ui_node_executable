@@ -41,6 +41,8 @@ def main():
     parser.add_argument("--ui_input_elements", type=str)
     parser.add_argument("--ui_output_elements", type=str)
     parser.add_argument("--ui_task_elements", type=str)
+    parser.add_argument("--ui_routes", type=str)
+    parser.add_argument("--ui_static", type=str)
     parser.add_argument("--ui_service_clients", type=str)
     parser.add_argument("--system_info", type=str)
     args, _ = parser.parse_known_args()  # type: ignore
@@ -53,6 +55,8 @@ def main():
     additional_task_elements = (
         json.loads(args.ui_task_elements) if args.ui_task_elements else None
     )
+    additional_routes = json.loads(args.ui_routes) if args.ui_routes else None
+    additional_static = json.loads(args.ui_static) if args.ui_static else None
     if args.ui_service_clients:
         ros_node._client_inputs_json = args.ui_service_clients
 
@@ -98,6 +102,7 @@ def main():
             additional_input_elements=additional_input_elements,
             additional_output_elements=additional_output_elements,
             additional_task_elements=additional_task_elements,
+            additional_static=additional_static,
             system_info=system_info,
             session_key=browser_session_key,
         )
@@ -108,6 +113,7 @@ def main():
         browser_app=browser_app,
         keys=keys,
         session_key=browser_session_key,
+        additional_routes=additional_routes,
     )
 
     if certificate is not None:
