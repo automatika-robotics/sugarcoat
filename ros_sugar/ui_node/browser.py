@@ -462,6 +462,12 @@ def build_browser_app(
     # Topics that are ALSO declared as UI inputs carry user content their
     # subscription echo is labeled "user"
     ui_input_names = {t.name for t in (ros_node.out_topics or [])}
+    # The component that publishes each topic, whose name labels it in the log
+    publishers = {
+        topic["name"]: component
+        for component, info in (fh.system_info or {}).get("components", {}).items()
+        for topic in info["out_topics"]
+    }
 
     # Per-connection server-push tasks (log + actions)
     _conn_tasks: Dict[Any, tuple] = {}
@@ -624,7 +630,11 @@ def build_browser_app(
                             continue
                         last_seen[name] = content
                         # Topics also declared as UI inputs carry user content
-                        data_src = "user" if name in ui_input_names else "robot"
+                        data_src = (
+                            "user"
+                            if name in ui_input_names
+                            else publishers.get(name, "robot")
+                        )
                         await log_data(
                             send, content, data_type=type_name, data_src=data_src
                         )

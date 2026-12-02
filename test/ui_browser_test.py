@@ -154,6 +154,61 @@ def test_log_leaves_out_a_type_without_a_log_element(tmp_path, monkeypatch):
     assert "done" in log
 
 
+def test_a_line_of_the_log_is_under_the_name_of_the_component_it_is_from(
+    tmp_path, monkeypatch
+):
+    """With several components that answer, the log shows which one did"""
+    import time
+
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.browser import build_browser_app
+
+    monkeypatch.chdir(tmp_path)  # FastHTML writes its session key to the cwd
+    node = _BrowserNode([
+        Topic(name=name, msg_type="String") for name in ("reply", "seen", "note")
+    ])
+
+    def publishes(name):
+        return {"in_topics": [], "out_topics": [{"name": name, "msg_type": "String"}]}
+
+    system_info = {
+        "components": {"assistant": publishes("reply"), "vision": publishes("seen")}
+    }
+    client = TestClient(build_browser_app(node, system_info=system_info))
+    with client.websocket_connect("/ws") as ws:
+        deadline = time.time() + 5.0
+        while len(node.output_listeners) < 3 and time.time() < deadline:
+            time.sleep(0.01)
+        node.publish("reply", "I am well.")
+        node.publish("seen", "A red mug.")
+        node.publish("note", "done")
+        log = ws.receive_text()
+        while "done" not in log:
+            log = ws.receive_text()
+
+    assert "&gt; assistant: </strong>I am well.</span>" in log
+    assert "&gt; vision: </strong>A red mug.</span>" in log
+    # a topic that no component of the recipe publishes is the robot's
+    assert "&gt; Robot: </strong>done</span>" in log
+
+
+def test_a_log_element_of_a_derived_package_gets_the_style_of_a_component():
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from ros_sugar.ui_node.elements import DEFAULT_STYLE, LOG_STYLES
+
+    # as a derived package looks up the style of a line by its source
+    assert LOG_STYLES.get("vision", DEFAULT_STYLE) == {
+        **LOG_STYLES["robot"],
+        "prefix": "> vision:",
+    }
+    assert LOG_STYLES.get("user", DEFAULT_STYLE)["prefix"] == "> User:"
+    assert LOG_STYLES.get("info", DEFAULT_STYLE) == DEFAULT_STYLE
+
+
 def test_action_result_is_logged_once_when_it_arrives_after_the_end(
     tmp_path, monkeypatch
 ):

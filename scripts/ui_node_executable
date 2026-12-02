@@ -61,6 +61,7 @@ def main():
         ros_node._client_inputs_json = args.ui_service_clients
 
     system_info = json.loads(args.system_info) if args.system_info else None
+    ros_node.system_info = system_info
 
     # A secure UI does not fall back to plain HTTP, or to an API without keys
     certificate = keys = browser_session_key = None

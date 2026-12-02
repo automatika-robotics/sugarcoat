@@ -42,7 +42,7 @@ def _log_my_data_element(logging_card, output, data_src: str):
 def output_element(
     logging_card,          # FastHTML container to append to
     output: Any,           # The deserialized callback output
-    data_src: str,         # Source label (e.g. "info", "user", "robot")
+    data_src: str,         # Source of the line: "info", "user", "robot", or the name of the component that published it
 ) -> FT:
     """Return the logging_card with new content appended."""
 ```
@@ -225,6 +225,7 @@ UI_ROUTES["my_package"] = routes
 - The routes are served under the package's name: `/status` above is reached at `/api/my_package/status`. The name may hold letters, digits, `_` and `-`.
 - They are under the same guards as the routes of the API itself: the same-origin check, the API keys and the session of the robot's own page. A WebSocket counts as a command, so it needs a key with the `command` scope.
 - They are served with `enable_ui(serve_browser=False)` too, as they are part of the API.
+- `ui_node.system_info["components"]` holds the components of the recipe by name, each with its `in_topics` and `out_topics`.
 - The function has to be at the top level of an importable module, as the Launcher passes its path to the UI node. If it cannot be imported or raises, an error is logged and the package's routes are left out; the rest of the API is served.
 
 ## Adding Static Files to the Browser UI
