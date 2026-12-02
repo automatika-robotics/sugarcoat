@@ -114,3 +114,59 @@ def test_launch_prefix_in_thread_mode_warns(launcher, caplog, monkeypatch):
 
     assert "launch_prefix" in caplog.text
     assert "no effect" in caplog.text
+
+
+def _prefix_text(action):
+    from launch.substitutions import TextSubstitution
+
+    return "".join(
+        sub.text for sub in action.process_description.prefix or []
+        if isinstance(sub, TextSubstitution)
+    )
+
+
+def test_cpus_place_the_component_process(launcher, monkeypatch):
+    """A component's cores reach its process as a taskset prefix, ahead of any
+    launch_prefix of its own so that one runs on the cores too."""
+    from ros_sugar.core.component import BaseComponent
+
+    monkeypatch.setattr("ros_sugar.utils.which", lambda cmd, **kw: "/usr/bin/" + cmd)
+    component = BaseComponent(component_name="placed_component")
+    component.cpus = [5, 4]
+    action = launcher._build_component_launch_action(
+        component, "automatika_ros_sugar", "executable"
+    )
+    assert _prefix_text(action) == "taskset -c 4,5"
+
+    component.launch_prefix = "nice -n 10"
+    action = launcher._build_component_launch_action(
+        component, "automatika_ros_sugar", "executable"
+    )
+    assert _prefix_text(action) == "taskset -c 4,5 nice -n 10"
+
+
+def test_cpus_must_be_core_numbers():
+    from ros_sugar.core.component import BaseComponent
+
+    component = BaseComponent(component_name="badly_placed_component")
+    assert component.cpus is None
+    for bad in ([], ["4"], [-1], "4-5"):
+        with pytest.raises(ValueError):
+            component.cpus = bad
+
+
+def test_cpus_in_thread_mode_warn(launcher, caplog, monkeypatch):
+    import logging
+
+    from ros_sugar.core.component import BaseComponent
+    from ros_sugar.launch import logger as launch_logger
+
+    component = BaseComponent(component_name="threaded_placed_component")
+    component.cpus = [4]
+
+    monkeypatch.setattr(launch_logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger=launch_logger.name):
+        launcher._setup_component_in_thread(component)
+
+    assert "cpus" in caplog.text
+    assert "no effect" in caplog.text

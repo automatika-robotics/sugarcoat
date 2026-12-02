@@ -12,6 +12,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Optional,
     Sequence,
@@ -71,6 +72,7 @@ from ..tf import TFListener, TFListenerConfig
 from ..utils import (
     ActionReturnType,
     camel_to_snake_case,
+    check_cpus,
     component_action,
     component_fallback,
     destroy_action_entities,
@@ -213,8 +215,10 @@ class BaseComponent(lifecycle.Node):
         self._additional_types: List[Type[SupportedType]] = []
 
         # Command prefix for this component's process in multiprocess launch,
-        # e.g. "taskset -c 4-7", "nice -n 10" or "perf record".
+        # e.g. "nice -n 10" or "perf record".
         self.launch_prefix: Optional[str] = None
+        # Preferred cores that the component runs on
+        self._cpus: Optional[List[int]] = None
 
         # Plugins attached by the Launcher, keyed by plugin id (HOST instances
         # in multithreaded launch, reconstructed CLIENT instances in
@@ -344,6 +348,16 @@ class BaseComponent(lifecycle.Node):
                 f"asking for a plugin, but none is attached: {orphaned}. "
                 "Those topics will behave as ordinary ROS topics."
             )
+
+    @property
+    def cpus(self) -> Optional[List[int]]:
+        """CPU cores this component's process runs on in multiprocess launch,
+        or ``None`` to leave it where the launcher runs."""
+        return self._cpus
+
+    @cpus.setter
+    def cpus(self, cpus: Optional[Iterable[int]]) -> None:
+        self._cpus = check_cpus(cpus, f"Component '{self.node_name}'")
 
     @property
     def _robot_plugin(self) -> Optional[Any]:

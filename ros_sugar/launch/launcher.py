@@ -69,7 +69,13 @@ from ..core.event import OnInternalEvent, Event
 from ..core._action_registry import SystemActionRegistry
 from .launch_actions import ComponentLaunchAction
 from ..base_clients import ServiceClientConfig, ActionClientConfig
-from ..utils import InvalidAction, action_handler, has_decorator, SomeEntitiesType
+from ..utils import (
+    InvalidAction,
+    SomeEntitiesType,
+    action_handler,
+    cpus_launch_prefix,
+    has_decorator,
+)
 from ..ui_node import UINode, UINodeConfig
 from ..robot import (
     AmbiguousPluginEntryError,
@@ -1025,6 +1031,7 @@ class Launcher:
             )
             return []
 
+        cpu_prefix = cpus_launch_prefix(plugin.cpus, f"Plugin '{plugin.id}'")
         host_publishes: List[Tuple[str, str]] = []
         for spec in specs:
             try:
@@ -1042,6 +1049,8 @@ class Launcher:
                 )
                 continue
             launch_kwargs = spec.launch_kwargs()
+            if cpu_prefix:
+                launch_kwargs["prefix"] = cpu_prefix
             remappings, published = self._plugin_process_inputs(plugin, spec)
             if remappings:
                 launch_kwargs["remappings"] = list(spec.remappings or []) + remappings
@@ -2157,6 +2166,14 @@ class Launcher:
         ]
         if rclpy_log_level:
             arguments += ["--ros-args", "--log-level", rclpy_log_level]
+        prefix = " ".join(
+            p
+            for p in (
+                cpus_launch_prefix(component.cpus, f"Component '{name}'"),
+                component.launch_prefix,
+            )
+            if p
+        ) or None
         if issubclass(component.__class__, ManagedEntity):
             return LifecycleNodeLaunchAction(
                 package=pkg_name,
@@ -2166,7 +2183,7 @@ class Launcher:
                 executable=executable_name,
                 output="screen",
                 arguments=arguments,
-                prefix=component.launch_prefix,
+                prefix=prefix,
             )
         return NodeLaunchAction(
             package=pkg_name,
@@ -2176,7 +2193,7 @@ class Launcher:
             executable=executable_name,
             output="screen",
             arguments=arguments,
-            prefix=component.launch_prefix,
+            prefix=prefix,
         )
 
     def _build_exit_handler_entity(
@@ -2300,14 +2317,16 @@ class Launcher:
         """
         Adds all components to be launched in separate threads
         """
-        if component.launch_prefix:
-            logger.warning(
-                f"Component '{component.node_name}' sets launch_prefix "
-                f"'{component.launch_prefix}', but runs multithreaded in a launcher "
-                "process with no process of its own, so the prefix has no effect. "
-                "Launch the component's package with multiprocessing=True to "
-                "apply it."
-            )
+        for setting, value in (("launch_prefix", component.launch_prefix),
+                               ("cpus", component.cpus)):
+            if value:
+                logger.warning(
+                    f"Component '{component.node_name}' sets {setting} "
+                    f"{value!r}, but runs multithreaded in a launcher process "
+                    "with no process of its own, so it has no effect. Launch "
+                    "the component's package with multiprocessing=True to "
+                    "apply it."
+                )
         component_action = ComponentLaunchAction(
             node=component,
             namespace=self._namespace,
