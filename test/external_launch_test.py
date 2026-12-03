@@ -145,6 +145,36 @@ def test_cpus_place_the_component_process(launcher, monkeypatch):
     assert _prefix_text(action) == "taskset -c 4,5 nice -n 10"
 
 
+def test_cpus_do_not_cut_the_component_threads(monkeypatch):
+    """rclpy sizes an executor from the cores its process may run on. A
+    component placed on one core would get one thread, and a call it makes to
+    its own service or action would then wait on itself."""
+    import os
+
+    from ros_sugar.launch import executable
+
+    created = {}
+
+    class Executor:
+        def __init__(self, num_threads=None):
+            created["num_threads"] = num_threads
+
+        def add_node(self, node):
+            pass
+
+        def remove_node(self, node):
+            pass
+
+        def spin(self):
+            pass
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {5}, raising=False)
+    monkeypatch.setattr(executable, "MultiThreadedExecutor", Executor)
+    monkeypatch.setattr(executable, "try_shutdown", lambda: None)
+    executable.run_component(object())
+    assert created["num_threads"] == os.cpu_count()
+
+
 def test_cpus_must_be_core_numbers():
     from ros_sugar.core.component import BaseComponent
 
