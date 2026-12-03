@@ -175,6 +175,43 @@ def test_cpus_do_not_cut_the_component_threads(monkeypatch):
     assert created["num_threads"] == os.cpu_count()
 
 
+def test_cpus_do_not_cut_the_launcher_threads(monkeypatch):
+    """The launcher's own executors run the Monitor and the components kept in
+    threads. A recipe started on one core would leave each of them one thread."""
+    import os
+    import time
+
+    import launch
+
+    from ros_sugar.core.component import BaseComponent
+    from ros_sugar.launch import launch_actions
+
+    created = {}
+
+    class Executor:
+        def __init__(self, num_threads=None, context=None):
+            created["num_threads"] = num_threads
+
+        def add_node(self, node):
+            pass
+
+        def remove_node(self, node):
+            pass
+
+        def spin_once(self, timeout_sec=None):
+            time.sleep(0.01)
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {5}, raising=False)
+    monkeypatch.setattr(launch_actions, "MultiThreadedExecutor", Executor)
+    component = BaseComponent(component_name="threaded_component")
+    action = launch_actions.ComponentLaunchAction(
+        node=component, name=component.node_name
+    )
+    action.execute(launch.LaunchContext())
+    action.shutdown()
+    assert created["num_threads"] == os.cpu_count()
+
+
 def test_cpus_must_be_core_numbers():
     from ros_sugar.core.component import BaseComponent
 
