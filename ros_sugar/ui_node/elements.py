@@ -1697,7 +1697,23 @@ def styled_outputs_grid(number_of_outputs: int) -> tuple:
 
 # ---- OUTPUT LOGGING CARD ELEMENTS ----
 
-LOG_STYLES = {
+# Default style for "info"
+DEFAULT_STYLE = {"prefix": ">", "cls": ""}
+
+
+class _LogStyles(dict):
+    """The styles of the lines of the log, by their source. A source that is none
+    of them is the name of a component: its lines look as the robot's, under its
+    name"""
+
+    def get(self, source, default=None):
+        if source in self:
+            return self[source]
+        return {**self["robot"], "prefix": f"> {source}:"}
+
+
+LOG_STYLES = _LogStyles({
+    "info": DEFAULT_STYLE,
     "alert": {"prefix": ">>>", "cls": f"{TextT.lg} tomorrow-night-green"},
     "error": {"prefix": ">>> ERROR: ", "cls": f"{TextT.lg} tomorrow-night-red"},
     "warn": {"prefix": ">>> WARNNING: ", "cls": f"{TextT.lg} tomorrow-night-yellow"},
@@ -1709,9 +1725,7 @@ LOG_STYLES = {
         "prefix": "> Robot:",
         "cls": f"{TextT.medium} font-bold tomorrow-night-green",
     },
-}
-# Default style for "info" or any other unspecified source
-DEFAULT_STYLE = {"prefix": ">", "cls": ""}
+})
 
 
 def _styled_logging_text(text: str, output_src: str = "info", div_id: str = "text"):
@@ -1719,7 +1733,8 @@ def _styled_logging_text(text: str, output_src: str = "info", div_id: str = "tex
     container = Div(cls="whitespace-pre-wrap ml-2 p-2 flex items-start", id=div_id)
     style = LOG_STYLES.get(output_src, DEFAULT_STYLE)
 
-    if output_src in ["user", "robot"]:
+    # Start a line of the user, the robot or a component with who it is from
+    if output_src not in ["info", "alert", "error", "warn"]:
         prefix_element = Strong(style["prefix"] + " ", cls=style["cls"])
         content_element = Span(prefix_element, f"{text}", id="inner-text")
         container(content_element)

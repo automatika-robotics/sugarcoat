@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import signal
 import threading
 
 import uvicorn
+from rclpy.signals import uninstall_signal_handlers
+from rclpy.utilities import try_shutdown
 
 from ros_sugar.launch.executable import run_component, setup_component
 from ros_sugar.ui_node import UINode, UINodeConfig
@@ -41,6 +44,8 @@ def main():
     parser.add_argument("--ui_input_elements", type=str)
     parser.add_argument("--ui_output_elements", type=str)
     parser.add_argument("--ui_task_elements", type=str)
+    parser.add_argument("--ui_routes", type=str)
+    parser.add_argument("--ui_static", type=str)
     parser.add_argument("--ui_service_clients", type=str)
     parser.add_argument("--system_info", type=str)
     args, _ = parser.parse_known_args()  # type: ignore
@@ -53,10 +58,13 @@ def main():
     additional_task_elements = (
         json.loads(args.ui_task_elements) if args.ui_task_elements else None
     )
+    additional_routes = json.loads(args.ui_routes) if args.ui_routes else None
+    additional_static = json.loads(args.ui_static) if args.ui_static else None
     if args.ui_service_clients:
         ros_node._client_inputs_json = args.ui_service_clients
 
     system_info = json.loads(args.system_info) if args.system_info else None
+    ros_node.system_info = system_info
 
     # A secure UI does not fall back to plain HTTP, or to an API without keys
     certificate = keys = browser_session_key = None
@@ -83,6 +91,19 @@ def main():
         # The node stays up, so the recipe's other components are still
         # activated. Only the UI is not served
         ros_node.get_logger().error(f"The UI is not served: {security_error}")
+        # NOTE: Take the signals from rclpy, which would shut the context down while
+        # the node's thread spins on it, and stay up until Ctrl-C. Then stop the
+        # node and let its thread end before the process does.
+        # Do not wait for Ctrl-C in `join()`. When interrupted, it leaves the
+        # thread marked as ended while it still runs (CPython before 3.13), and
+        # a process that ends under a thread that is still in rclpy aborts
+        uninstall_signal_handlers()
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            signal.pause()
+        except KeyboardInterrupt:
+            pass
+        try_shutdown()
         ros_thread.join()
         return
 
@@ -98,6 +119,7 @@ def main():
             additional_input_elements=additional_input_elements,
             additional_output_elements=additional_output_elements,
             additional_task_elements=additional_task_elements,
+            additional_static=additional_static,
             system_info=system_info,
             session_key=browser_session_key,
         )
@@ -108,6 +130,7 @@ def main():
         browser_app=browser_app,
         keys=keys,
         session_key=browser_session_key,
+        additional_routes=additional_routes,
     )
 
     if certificate is not None:
@@ -132,7 +155,13 @@ def main():
         f"Access the recipe UI at: {protocol}://<IP_ADDRESS_OF_THE_ROBOT>:{ros_node_config.port}"
     )
 
-    uvicorn.Server(server_config(api_app, ros_node_config.port, certificate)).run()
+    try:
+        uvicorn.Server(server_config(api_app, ros_node_config.port, certificate)).run()
+    except KeyboardInterrupt:
+        pass
+    # Stop the ROS node with the server and let its thread end 
+    try_shutdown()
+    ros_thread.join()
 
 
 if __name__ == "__main__":

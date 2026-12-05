@@ -27,6 +27,10 @@ class _BrowserNode:
     def srv_clients_inputs_dicts(self):
         return []
 
+    def update_configs(self, data):
+        """No component answers a change of its settings"""
+        return None
+
     def action_clients_inputs_dicts(self):
         return self.actions
 
@@ -152,6 +156,61 @@ def test_log_leaves_out_a_type_without_a_log_element(tmp_path, monkeypatch):
         log = ws.receive_text()
 
     assert "done" in log
+
+
+def test_a_line_of_the_log_is_under_the_name_of_the_component_it_is_from(
+    tmp_path, monkeypatch
+):
+    """With several components that answer, the log shows which one did"""
+    import time
+
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.browser import build_browser_app
+
+    monkeypatch.chdir(tmp_path)  # FastHTML writes its session key to the cwd
+    node = _BrowserNode([
+        Topic(name=name, msg_type="String") for name in ("reply", "seen", "note")
+    ])
+
+    def publishes(name):
+        return {"in_topics": [], "out_topics": [{"name": name, "msg_type": "String"}]}
+
+    system_info = {
+        "components": {"assistant": publishes("reply"), "vision": publishes("seen")}
+    }
+    client = TestClient(build_browser_app(node, system_info=system_info))
+    with client.websocket_connect("/ws") as ws:
+        deadline = time.time() + 5.0
+        while len(node.output_listeners) < 3 and time.time() < deadline:
+            time.sleep(0.01)
+        node.publish("reply", "I am well.")
+        node.publish("seen", "A red mug.")
+        node.publish("note", "done")
+        log = ws.receive_text()
+        while "done" not in log:
+            log = ws.receive_text()
+
+    assert "&gt; assistant: </strong>I am well.</span>" in log
+    assert "&gt; vision: </strong>A red mug.</span>" in log
+    # a topic that no component of the recipe publishes is the robot's
+    assert "&gt; Robot: </strong>done</span>" in log
+
+
+def test_a_log_element_of_a_derived_package_gets_the_style_of_a_component():
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from ros_sugar.ui_node.elements import DEFAULT_STYLE, LOG_STYLES
+
+    # as a derived package looks up the style of a line by its source
+    assert LOG_STYLES.get("vision", DEFAULT_STYLE) == {
+        **LOG_STYLES["robot"],
+        "prefix": "> vision:",
+    }
+    assert LOG_STYLES.get("user", DEFAULT_STYLE)["prefix"] == "> User:"
+    assert LOG_STYLES.get("info", DEFAULT_STYLE) == DEFAULT_STYLE
 
 
 def test_action_result_is_logged_once_when_it_arrives_after_the_end(
@@ -439,6 +498,42 @@ def test_the_page_serves_no_file_outside_its_static_folder(tmp_path, monkeypatch
         assert "not for the network" not in response.text
 
 
+def test_a_derived_package_adds_static_files_and_scripts(tmp_path, monkeypatch):
+    """The page loads the scripts a package names, and the other files of its
+    folder can be fetched, such as a module one of the scripts loads"""
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.browser import build_browser_app
+
+    monkeypatch.chdir(tmp_path)  # FastHTML writes its session key to the cwd
+    folder = tmp_path / "package_static"
+    folder.mkdir()
+    (folder / "talk.js").write_text("// talk")
+    (folder / "worklet.js").write_text("// worklet")
+    (tmp_path / "secret.js").write_text("// not for the network")
+    static = [("my_package", str(folder), ["talk.js"])]
+    client = TestClient(build_browser_app(_BrowserNode([]), additional_static=static))
+
+    page = client.get("/").text
+    assert 'src="ext/my_package/talk.js"' in page
+    assert "worklet.js" not in page
+    assert client.get("/ext/my_package/talk.js").text == "// talk"
+    assert client.get("/ext/my_package/worklet.js").text == "// worklet"
+    # beside the files of the UI itself
+    assert client.get("/custom.css").status_code == 200
+    # and nothing from outside the package's folder
+    for path in (
+        "/ext/my_package/%2E%2E/secret.js",
+        "/ext/my_package/..%2Fsecret.js",
+        "/ext/another_package/talk.js",
+    ):
+        response = client.get(path)
+        assert response.status_code == 404, path
+        assert "not for the network" not in response.text
+
+
 def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
     """The browser front end serves copies of the files FastHTML and MonsterUI
     load from CDNs. Their Python code generates markup for those exact files, so
@@ -446,7 +541,7 @@ def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
     copies updated or its version bounded"""
     pytest.importorskip("fasthtml")
     pytest.importorskip("monsterui")
-    from fasthtml.core import def_hdrs, htmx_exts
+    from fasthtml.core import fhjsscr, htmx_exts, htmxsrc, scopesrc, surrsrc
     from monsterui.all import Theme
 
     from ros_sugar.ui_node.frontend import _THEME_FILES
@@ -458,7 +553,12 @@ def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
             if (h.attrs.get("src") or h.attrs.get("href") or "").startswith("http")
         }
 
-    fasthtml_files = urls(def_hdrs()) | {htmx_exts["ws"]}
+    # The files of htmx 2, which the front end serves whatever FastHTML's default
+    fasthtml_files = {
+        # One call differs from the 1.0.12 copy, and does the same with htmx 2
+        url.replace("fasthtml-js@1.0.13", "fasthtml-js@1.0.12")
+        for url in urls([htmxsrc, fhjsscr, surrsrc, scopesrc]) | {htmx_exts["ws"]}
+    }
     assert fasthtml_files == {
         "https://cdn.jsdelivr.net/npm/htmx.org@2.0.7/dist/htmx.js",
         "https://cdn.jsdelivr.net/gh/answerdotai/fasthtml-js@1.0.12/fasthtml.js",
@@ -469,6 +569,30 @@ def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
     assert urls(Theme.red.headers()) == _THEME_FILES, (
         "MonsterUI's theme loads other files than static/vendor has copies of"
     )
+
+
+def test_a_toast_is_sent_the_way_htmx_2_takes_it(tmp_path, monkeypatch):
+    """The page loads htmx 2 from static/vendor, which shows a toast that comes
+    as an out-of-band swap. From 0.15 on FastHTML answers for htmx 4 by default,
+    in a format htmx 2 leaves alone"""
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.browser import build_browser_app
+
+    monkeypatch.chdir(tmp_path)  # FastHTML writes its session key to the cwd
+    # No component answers the node, which the page tells in a toast
+    client = TestClient(build_browser_app(_BrowserNode([])))
+
+    page = client.post(
+        "/settings/submit",
+        data={"component_name": "echo"},
+        headers={"HX-Request": "true"},
+    )
+
+    assert "No answer from the component" in page.text
+    assert 'hx-swap-oob="beforeend:#fh-toast-container"' in page.text
 
 
 # ---------------------------------------------------------------------------

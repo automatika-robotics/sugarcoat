@@ -89,6 +89,7 @@ class FHApp:
         additional_input_elements: Optional[List[Tuple]] = None,
         additional_output_elements: Optional[List[Tuple]] = None,
         additional_task_elements: Optional[List[Tuple]] = None,
+        additional_static: Optional[List[Tuple]] = None,
         hide_settings_panel: bool = False,
         system_info: Optional[Dict] = None,
         session_key: Optional[str] = None,
@@ -118,6 +119,11 @@ class FHApp:
             hdrs.append(Script(src="audio_manager.js"))
         if system_info is not None:
             hdrs.append(Script(src="system_graph.js"))
+        # The static files of derived packages, each package under ext/<name>/
+        static_folders = {}
+        for name, folder, scripts in additional_static or []:
+            static_folders[name] = Path(folder)
+            hdrs.extend(Script(src=f"ext/{name}/{script}") for script in scripts)
         # A secure UI signs its session with its own key and sends the cookie
         # over HTTPS only
         session = (
@@ -131,10 +137,18 @@ class FHApp:
             default_hdrs=False,
             **session,
         )
+        # Answer in the format of htmx 2, the version served from static/vendor.
+        # Set as an attribute: older FastHTML takes no such argument
+        self.app.htmx4 = False  # pyright: ignore[reportAttributeAccessIssue]
         self.rt = self.app.route
 
         @self.app.get("/{fname:path}.{ext:static}")
         def _static(fname: str, ext: str):
+            # A file of a derived package is served from the package's folder
+            prefix, _, rest = fname.partition("/")
+            name, _, rest = rest.partition("/")
+            if prefix == "ext" and name in static_folders:
+                return _static_file(static_folders[name], f"{rest}.{ext}")
             return _static_file(static_src, f"{fname}.{ext}")
 
         if not configs:

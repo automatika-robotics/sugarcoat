@@ -3,6 +3,7 @@
 from __future__ import annotations
 import os
 import inspect
+import re
 import sys
 import json
 from typing import (
@@ -68,7 +69,13 @@ from ..core.event import OnInternalEvent, Event
 from ..core._action_registry import SystemActionRegistry
 from .launch_actions import ComponentLaunchAction
 from ..base_clients import ServiceClientConfig, ActionClientConfig
-from ..utils import InvalidAction, action_handler, has_decorator, SomeEntitiesType
+from ..utils import (
+    InvalidAction,
+    SomeEntitiesType,
+    action_handler,
+    cpus_launch_prefix,
+    has_decorator,
+)
 from ..ui_node import UINode, UINodeConfig
 from ..robot import (
     AmbiguousPluginEntryError,
@@ -121,7 +128,12 @@ def _check_ros_executable(package: str, executable: str) -> None:
         )
 
 
+# Additional UI elements a derived package adds to the web UI
 UI_EXTENSIONS = {}
+# Routes a derived package adds to the API of the UI node
+UI_ROUTES = {}
+# Static files a derived package adds to the browser UI
+UI_STATIC = {}
 
 
 class Launcher:
@@ -545,6 +557,25 @@ class Launcher:
                     f"{key.__module__}.{key.__qualname__}",
                     f"{element.__module__}.{element.__qualname__}",
                 ))
+
+        # The routes of derived packages, as the path of the function that
+        # builds them
+        self._ui_routes = [
+            (name, f"{builder.__module__}.{builder.__qualname__}")
+            for name, builder in UI_ROUTES.items()
+        ]
+        # The static files of derived packages, only if browser UI is enabled
+        self._ui_static = [
+            (name, str(folder), list(scripts))
+            for name, (folder, scripts) in (UI_STATIC if serve_browser else {}).items()
+        ]
+        # A package's name is part of the address of its routes and files
+        for name, *_ in self._ui_routes + self._ui_static:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError(
+                    f"'{name}' cannot name a package in UI_ROUTES or UI_STATIC: "
+                    "use letters, digits, '_' and '-' only"
+                )
 
         routine_names = self._ui_routine_names(routines or [])
         self._ui_routines = [r for r in routines or [] if isinstance(r, Routine)]
@@ -1000,6 +1031,7 @@ class Launcher:
             )
             return []
 
+        cpu_prefix = cpus_launch_prefix(plugin.cpus, f"Plugin '{plugin.id}'")
         host_publishes: List[Tuple[str, str]] = []
         for spec in specs:
             try:
@@ -1017,6 +1049,8 @@ class Launcher:
                 )
                 continue
             launch_kwargs = spec.launch_kwargs()
+            if cpu_prefix:
+                launch_kwargs["prefix"] = cpu_prefix
             remappings, published = self._plugin_process_inputs(plugin, spec)
             if remappings:
                 launch_kwargs["remappings"] = list(spec.remappings or []) + remappings
@@ -1396,17 +1430,29 @@ class Launcher:
                         "names identify a routine in its cursor topic and to the "
                         "control actions, so they must be unique"
                     )
-        known_components = [component.node_name for component in self._components]
         # Every action the routine can run, not only its steps: a fallback or a
         # terminal action reaching a component the Monitor cannot call fails the
         # same way, at the worst possible moment
-        for action in routine.actions():
+        self.__verify_reachable(routine.actions(), f"routine '{routine.name}'")
+
+    def __verify_reachable(self, actions: List[Action], owner_name: str) -> None:
+        """Check that the Monitor can reach the actions it is given to run.
+
+        :param actions: The actions the Monitor will dispatch
+        :type actions: List[Action]
+        :param owner_name: What they belong to, as the error names it
+        :type owner_name: str
+        :raises InvalidAction: If an action targets an unknown component, or
+            carries an argument that cannot be sent to it
+        """
+        known_components = [component.node_name for component in self._components]
+        for action in actions:
             owner = action.parent_component
             if not owner:
                 continue
             if owner not in known_components:
                 raise InvalidAction(
-                    f"Action '{action.action_name}' of routine '{routine.name}' targets "
+                    f"Action '{action.action_name}' of {owner_name} targets "
                     f"component '{owner}', which is unknown or not added to the Launcher"
                 )
             # The Monitor dispatches the action over its component's own
@@ -1414,7 +1460,7 @@ class Launcher:
             # irrelevant, and what makes the arguments have to survive JSON
             reason = unroutable_arguments(action)
             if reason:
-                raise InvalidAction(f"In routine '{routine.name}': {reason}")
+                raise InvalidAction(f"In {owner_name}: {reason}")
 
     def __warn_about_unregistered_ui_routines(self) -> None:
         """Say so when the UI is given the name of a routine nothing registers.
@@ -1487,8 +1533,20 @@ class Launcher:
                         event, action, bridge_events_per_target
                     )
                     continue
-                # Check if it is a component action:
-                if isinstance(action, Action) and action.component_action:
+                # An action with a fallback is run by the Monitor
+                # TODO: Let a component run its own action when it has a
+                # fallback, and only send the fallback through the Monitor
+                has_fallback = (
+                    isinstance(action, Action)
+                    and action.on_fail == "fallback"
+                    and not action._is_lifecycle_action
+                )
+                # Check if it is a component action
+                if (
+                    isinstance(action, Action)
+                    and action.component_action
+                    and not has_fallback
+                ):
                     action_object = action.executable.__self__
                     if components_list.count(action_object) <= 0:
                         raise InvalidAction(
@@ -1509,12 +1567,15 @@ class Launcher:
                 elif isinstance(action, Action) and action._is_monitor_action:
                     # Action to execute through the monitor
                     self.__update_dict_list(self._monitor_events_actions, event, action)
-                elif isinstance(action, Action) and action.is_monitored:
+                elif isinstance(action, Action) and (action.is_monitored or has_fallback):
                     # A monitored recipe method would otherwise run in the launch
                     # context, where its return value is discarded and a blocking
                     # watch would stall the launch loop. The Monitor runs it on its
                     # own thread instead, which is what the launch context does
                     # anyway (the LaunchContext handed to an OpaqueFunction is unused)
+                    self.__verify_reachable(
+                        [a for a in (action, action.fallback) if a], f"event '{event}'"
+                    )
                     self.__update_dict_list(self._monitor_events_actions, event, action)
                 elif isinstance(action, Routine):
                     # A routine spans components, so no component can host it.
@@ -1549,9 +1610,17 @@ class Launcher:
         """
         from std_msgs.msg import Bool
 
+        # An action with a fallback is run by the Monitor
+        has_fallback = (
+            isinstance(action, Action)
+            and action.on_fail == "fallback"
+            and not action._is_lifecycle_action
+        )
         # condition_owner is always the Recipe (Launcher/Monitor)
         consequence_owner: Optional[str] = (
-            action.parent_component if isinstance(action, Action) else None
+            action.parent_component
+            if isinstance(action, Action) and not has_fallback
+            else None
         )
 
         # Case 1: Recipe-level condition + non-component consequence.
@@ -1566,10 +1635,13 @@ class Launcher:
             if isinstance(action, Action) and action._is_monitor_action:
                 # Action to execute through the monitor
                 self.__update_dict_list(self._monitor_events_actions, event, action)
-            elif isinstance(action, Action) and action.is_monitored:
+            elif isinstance(action, Action) and (action.is_monitored or has_fallback):
                 # Runs in the Monitor rather than the launch context, so its
                 # return value stays visible and a blocking watch cannot stall
                 # the launch loop
+                self.__verify_reachable(
+                    [a for a in (action, action.fallback) if a], f"event '{event}'"
+                )
                 self.__update_dict_list(self._monitor_events_actions, event, action)
             elif isinstance(action, Routine):
                 # Hosted by the Monitor, which is the only node that can reach
@@ -2035,6 +2107,10 @@ class Launcher:
             json.dumps(self._ui_output_elements),
             "--ui_task_elements",
             json.dumps(self._ui_task_elements),
+            "--ui_routes",
+            json.dumps(self._ui_routes),
+            "--ui_static",
+            json.dumps(self._ui_static),
             "--ui_service_clients",
             ui_node._client_inputs_json,
             "--system_info",
@@ -2090,6 +2166,14 @@ class Launcher:
         ]
         if rclpy_log_level:
             arguments += ["--ros-args", "--log-level", rclpy_log_level]
+        prefix = " ".join(
+            p
+            for p in (
+                cpus_launch_prefix(component.cpus, f"Component '{name}'"),
+                component.launch_prefix,
+            )
+            if p
+        ) or None
         if issubclass(component.__class__, ManagedEntity):
             return LifecycleNodeLaunchAction(
                 package=pkg_name,
@@ -2099,7 +2183,7 @@ class Launcher:
                 executable=executable_name,
                 output="screen",
                 arguments=arguments,
-                prefix=component.launch_prefix,
+                prefix=prefix,
             )
         return NodeLaunchAction(
             package=pkg_name,
@@ -2109,7 +2193,7 @@ class Launcher:
             executable=executable_name,
             output="screen",
             arguments=arguments,
-            prefix=component.launch_prefix,
+            prefix=prefix,
         )
 
     def _build_exit_handler_entity(
@@ -2233,14 +2317,16 @@ class Launcher:
         """
         Adds all components to be launched in separate threads
         """
-        if component.launch_prefix:
-            logger.warning(
-                f"Component '{component.node_name}' sets launch_prefix "
-                f"'{component.launch_prefix}', but runs multithreaded in a launcher "
-                "process with no process of its own, so the prefix has no effect. "
-                "Launch the component's package with multiprocessing=True to "
-                "apply it."
-            )
+        for setting, value in (("launch_prefix", component.launch_prefix),
+                               ("cpus", component.cpus)):
+            if value:
+                logger.warning(
+                    f"Component '{component.node_name}' sets {setting} "
+                    f"{value!r}, but runs multithreaded in a launcher process "
+                    "with no process of its own, so it has no effect. Launch "
+                    "the component's package with multiprocessing=True to "
+                    "apply it."
+                )
         component_action = ComponentLaunchAction(
             node=component,
             namespace=self._namespace,

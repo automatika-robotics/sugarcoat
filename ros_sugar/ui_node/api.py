@@ -1,7 +1,8 @@
 """JSON / WebSocket API for the UI node"""
 
 import asyncio
-from typing import Any, Dict, List, Optional
+import importlib
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     from starlette.applications import Starlette
@@ -623,6 +624,7 @@ def build_api_app(
     browser_app: Optional[Any] = None,
     keys: Optional[ApiKeys] = None,
     session_key: Optional[str] = None,
+    additional_routes: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> Starlette:
     """Build the application exposing the JSON / WS API.
 
@@ -634,6 +636,9 @@ def build_api_app(
     :param keys: API keys the API requires. None serves it without keys
     :param session_key: Secret of the cookie giving the browser front end the
         API without a key. Used only with ``keys`` and a ``browser_app``
+    :param additional_routes: Routes of derived packages, each as the package's
+        name and the path of the function that builds its routes from the UI
+        node. They are served under ``/api/<package name>/``
     :return: The Starlette API application.
     """
 
@@ -655,6 +660,16 @@ def build_api_app(
         *_routine_routes(ros_node),
         *_world_routes(ros_node),
     ]
+    # The routes of derived packages, each package under its own prefix
+    for name, builder_path in additional_routes or []:
+        module_name, _, builder_name = builder_path.rpartition(".")
+        try:
+            builder = getattr(importlib.import_module(module_name), builder_name)
+            routes.append(Mount(f"{API_BASE}/{name}", routes=builder(ros_node)))
+        except Exception as e:
+            ros_node.get_logger().error(
+                f"The routes of '{name}' are not served: {builder_path} failed: {e}"
+            )
     # Mount the browser app last so the specific /api/* routes take precedence
     if browser_app is not None:
         routes.append(Mount("/", app=browser_app))
