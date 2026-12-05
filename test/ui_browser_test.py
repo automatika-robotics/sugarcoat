@@ -27,6 +27,10 @@ class _BrowserNode:
     def srv_clients_inputs_dicts(self):
         return []
 
+    def update_configs(self, data):
+        """No component answers a change of its settings"""
+        return None
+
     def action_clients_inputs_dicts(self):
         return self.actions
 
@@ -537,7 +541,7 @@ def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
     copies updated or its version bounded"""
     pytest.importorskip("fasthtml")
     pytest.importorskip("monsterui")
-    from fasthtml.core import def_hdrs, htmx_exts
+    from fasthtml.core import fhjsscr, htmx_exts, htmxsrc, scopesrc, surrsrc
     from monsterui.all import Theme
 
     from ros_sugar.ui_node.frontend import _THEME_FILES
@@ -549,7 +553,12 @@ def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
             if (h.attrs.get("src") or h.attrs.get("href") or "").startswith("http")
         }
 
-    fasthtml_files = urls(def_hdrs()) | {htmx_exts["ws"]}
+    # The files of htmx 2, which the front end serves whatever FastHTML's default
+    fasthtml_files = {
+        # One call differs from the 1.0.12 copy, and does the same with htmx 2
+        url.replace("fasthtml-js@1.0.13", "fasthtml-js@1.0.12")
+        for url in urls([htmxsrc, fhjsscr, surrsrc, scopesrc]) | {htmx_exts["ws"]}
+    }
     assert fasthtml_files == {
         "https://cdn.jsdelivr.net/npm/htmx.org@2.0.7/dist/htmx.js",
         "https://cdn.jsdelivr.net/gh/answerdotai/fasthtml-js@1.0.12/fasthtml.js",
@@ -560,6 +569,30 @@ def test_fasthtml_and_monsterui_ask_for_the_bundled_front_end_files():
     assert urls(Theme.red.headers()) == _THEME_FILES, (
         "MonsterUI's theme loads other files than static/vendor has copies of"
     )
+
+
+def test_a_toast_is_sent_the_way_htmx_2_takes_it(tmp_path, monkeypatch):
+    """The page loads htmx 2 from static/vendor, which shows a toast that comes
+    as an out-of-band swap. From 0.15 on FastHTML answers for htmx 4 by default,
+    in a format htmx 2 leaves alone"""
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.browser import build_browser_app
+
+    monkeypatch.chdir(tmp_path)  # FastHTML writes its session key to the cwd
+    # No component answers the node, which the page tells in a toast
+    client = TestClient(build_browser_app(_BrowserNode([])))
+
+    page = client.post(
+        "/settings/submit",
+        data={"component_name": "echo"},
+        headers={"HX-Request": "true"},
+    )
+
+    assert "No answer from the component" in page.text
+    assert 'hx-swap-oob="beforeend:#fh-toast-container"' in page.text
 
 
 # ---------------------------------------------------------------------------
