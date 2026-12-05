@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import signal
 import threading
 
 import uvicorn
+from rclpy.signals import uninstall_signal_handlers
+from rclpy.utilities import try_shutdown
 
 from ros_sugar.launch.executable import run_component, setup_component
 from ros_sugar.ui_node import UINode, UINodeConfig
@@ -88,6 +91,19 @@ def main():
         # The node stays up, so the recipe's other components are still
         # activated. Only the UI is not served
         ros_node.get_logger().error(f"The UI is not served: {security_error}")
+        # NOTE: Take the signals from rclpy, which would shut the context down while
+        # the node's thread spins on it, and stay up until Ctrl-C. Then stop the
+        # node and let its thread end before the process does.
+        # Do not wait for Ctrl-C in `join()`. When interrupted, it leaves the
+        # thread marked as ended while it still runs (CPython before 3.13), and
+        # a process that ends under a thread that is still in rclpy aborts
+        uninstall_signal_handlers()
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            signal.pause()
+        except KeyboardInterrupt:
+            pass
+        try_shutdown()
         ros_thread.join()
         return
 
@@ -139,7 +155,13 @@ def main():
         f"Access the recipe UI at: {protocol}://<IP_ADDRESS_OF_THE_ROBOT>:{ros_node_config.port}"
     )
 
-    uvicorn.Server(server_config(api_app, ros_node_config.port, certificate)).run()
+    try:
+        uvicorn.Server(server_config(api_app, ros_node_config.port, certificate)).run()
+    except KeyboardInterrupt:
+        pass
+    # Stop the ROS node with the server and let its thread end 
+    try_shutdown()
+    ros_thread.join()
 
 
 if __name__ == "__main__":
