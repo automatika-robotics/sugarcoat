@@ -468,6 +468,28 @@ def test_the_page_loads_nothing_from_other_hosts(tmp_path, monkeypatch):
             assert client.get("/" + url.lstrip("/")).status_code == 200, url
 
 
+def test_a_map_keeps_its_element_when_the_main_page_is_swapped(tmp_path, monkeypatch):
+    """Routine, service and action buttons answer with the whole main page. A
+    map element swapped for a new one opens a new stream, which sends the whole
+    grid again, so htmx is told to keep the element it has"""
+    import re
+
+    pytest.importorskip("fasthtml")
+    pytest.importorskip("monsterui")
+    from starlette.testclient import TestClient
+
+    from ros_sugar.ui_node.browser import build_browser_app
+
+    monkeypatch.chdir(tmp_path)  # FastHTML writes its session key to the cwd
+    node = _BrowserNode([Topic(name="map", msg_type="OccupancyGrid")])
+    page = TestClient(build_browser_app(node)).get("/").text
+
+    (element,) = re.findall(r'<div\b[^>]*\bname="map-canvas"[^>]*>', page)
+    assert "hx-preserve" in element
+    # htmx finds the element to keep by its id
+    assert 'id="map"' in element
+
+
 def test_the_page_serves_no_file_outside_its_static_folder(tmp_path, monkeypatch):
     """A URL climbing out of the static folder with '..' must not reach other
     files, as FastHTML's own static route lets it"""

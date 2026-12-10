@@ -1133,10 +1133,12 @@ def _out_map_element(
             DivHStacked(
                 _map_control_buttons(topic_name, map_output_markers, point_inputs),
             ),
+            # NOTE: Keep as it is across swaps of the page (hx-preserve)
             Div(
                 id=topic_name,
                 name="map-canvas",
                 style="width: 100%; height: auto; background-color: #333;",
+                hx_preserve=True,
             ),
             cols=1,
             cls="space-y-2 inner-main-card p-2 m-0",

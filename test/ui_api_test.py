@@ -942,24 +942,40 @@ def test_interfaces_includes_worlds():
     worlds = {w["name"]: w for w in doc["worlds"]}
     assert "map" in worlds
     assert worlds["map"]["stream"] == "WS /api/world/map"
+    assert worlds["map"]["cells"] == "GET /api/world/map/cells"
     overlay_names = {o["name"] for o in worlds["map"]["overlays"]}
     assert {"odom", "plan"} <= overlay_names
 
 
-def test_world_stream_emits_grid_and_markers():
-    node = _ApiNode()
-    # The grid's UI content is the flat map metadata + data the callback now
-    # produces; the world wraps it in a publish op.
-    node.latest["map"] = {
+def _grid_content(cells, width, height, resolution=0.5):
+    """An occupancy grid's UI content, as its callback makes it"""
+    import array as _array
+
+    return {
         "frame_id": "map",
-        "resolution": 0.5,
-        "width": 2,
-        "height": 2,
+        "resolution": resolution,
+        "width": width,
+        "height": height,
         "origin_x": 0.0,
         "origin_y": 0.0,
         "origin_yaw": 0.0,
-        "data": "AAECAw==",
+        "data": _array.array("b", cells).tobytes(),
     }
+
+
+def _announced_grid(client):
+    """The grid announcement a world stream opens with"""
+    with client.websocket_connect("/api/world/map") as ws:
+        frame = ws.receive_json()
+    assert frame["op"] == "publish"
+    return frame["msg"]
+
+
+def test_world_stream_emits_grid_and_markers():
+    node = _ApiNode()
+    # The grid's UI content is the flat map metadata + data the callback
+    # produces; the world announces it in a publish op.
+    node.latest["map"] = _grid_content([0, 100, -1, 0], width=2, height=2)
     node.latest["odom"] = {"frame_id": "odom", "data": [1.0, 2.0, 0.0, 0.5, 0.0]}
     node.latest["plan"] = {"frame_id": "map", "data": [0.0, 0.0, 1.0, 1.0]}
 
@@ -973,12 +989,129 @@ def test_world_stream_emits_grid_and_markers():
 
     grid_msg = by_op["publish"][0]["msg"]
     assert grid_msg["width"] == 2
-    assert grid_msg["data"] == "AAECAw=="  # raw occupancy data, never a JPEG
+    assert grid_msg["frame_id"] == "map"
+    # The cells are not in the stream: the announcement tells where they are
+    assert "data" not in grid_msg
+    assert grid_msg["cells"] == f"/api/world/map/cells?version={grid_msg['version']}"
 
     overlays = {m["id"]: m for m in by_op.get("overlay", [])}
     paths = {m["id"]: m for m in by_op.get("path", [])}
     assert overlays["odom"]["x"] == 1.0 and overlays["odom"]["theta"] == 0.5
     assert paths["plan"]["points"] == [0.0, 0.0, 1.0, 1.0]
+
+
+def test_world_cells_are_the_announced_grid_compressed():
+    import gzip
+
+    node = _ApiNode()
+    node.latest["map"] = _grid_content([0, 100, -1, 0, 0, 100], width=3, height=2)
+    client = _make_client(node)
+    announced = _announced_grid(client)
+
+    # Read undecoded, to see what goes over the wire
+    with client.stream("GET", announced["cells"]) as resp:
+        body = b"".join(resp.iter_raw())
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    assert gzip.decompress(body) == node.latest["map"]["data"]
+    assert resp.headers["x-grid-version"] == announced["version"]
+    assert (resp.headers["x-grid-width"], resp.headers["x-grid-height"]) == ("3", "2")
+    assert float(resp.headers["x-grid-resolution"]) == 0.5
+    # A version names its cells for good, so a browser keeps them
+    assert "immutable" in resp.headers["cache-control"]
+
+    # An HTTP client decodes them itself, and without a version gets the latest
+    resp = client.get("/api/world/map/cells")
+    assert resp.content == node.latest["map"]["data"]
+    assert resp.headers["cache-control"] == "no-store"
+
+
+def test_world_grid_version_follows_cells_and_placement():
+    node = _ApiNode()
+    node.latest["map"] = _grid_content([0, 100, -1, 0], width=2, height=2)
+    client = _make_client(node)
+    first = _announced_grid(client)
+
+    # The same grid announced again, as on a reconnect: nothing new to fetch
+    assert _announced_grid(client)["version"] == first["version"]
+
+    # The same cells placed elsewhere are another grid
+    moved = dict(node.latest["map"], origin_x=3.0)
+    node.latest["map"] = moved
+    second = _announced_grid(client)
+    assert second["version"] != first["version"]
+
+    # The replaced grid is gone, and the answer names the one that took its place
+    resp = client.get(first["cells"])
+    assert resp.status_code == 404
+    assert resp.json()["version"] == second["version"]
+
+    node.latest["map"] = _grid_content([0, 0, -1, 0], width=2, height=2)
+    assert _announced_grid(client)["version"] not in (first["version"], second["version"])
+
+
+def test_world_cells_are_packed_once_for_all_clients():
+    import gzip
+    from unittest import mock
+
+    node = _ApiNode()
+    node.latest["map"] = _grid_content([0, 100, -1, 0], width=2, height=2)
+    client = _make_client(node)
+    with mock.patch("ros_sugar.ui_node.api_utils.gzip.compress", wraps=gzip.compress) as packing:
+        for _ in range(3):
+            announced = _announced_grid(client)
+            assert client.get(announced["cells"]).status_code == 200
+        assert packing.call_count == 1
+
+        # Nor is a map that is published again unchanged, as a new message
+        node.latest["map"] = dict(node.latest["map"])
+        assert _announced_grid(client)["version"] == announced["version"]
+        assert packing.call_count == 1
+
+        node.latest["map"] = _grid_content([0, 100, 100, 0], width=2, height=2)
+        assert _announced_grid(client)["version"] != announced["version"]
+        assert packing.call_count == 2
+
+
+def test_world_cells_capped_keep_the_walls():
+    node = _ApiNode()
+    # 5 x 3, rows from the origin. Occupied wins over free, free over unknown
+    node.latest["map"] = _grid_content(
+        [
+            -1, -1, 0, 0, 100,
+            -1, -1, 0, -1, -1,
+            0, -1, -1, -1, -1,
+        ],
+        width=5,
+        height=3,
+    )  # fmt: skip
+    client = _make_client(node)
+
+    resp = client.get("/api/world/map/cells?max_cells=6")
+    assert (resp.headers["x-grid-width"], resp.headers["x-grid-height"]) == ("3", "2")
+    assert float(resp.headers["x-grid-resolution"]) == 1.0
+    assert list(resp.content) == [255, 0, 100, 0, 255, 255]  # 255 is int8 -1
+
+    # Halved again, to a single row of two cells
+    resp = client.get("/api/world/map/cells?max_cells=2")
+    assert (resp.headers["x-grid-width"], resp.headers["x-grid-height"]) == ("2", "1")
+    assert float(resp.headers["x-grid-resolution"]) == 2.0
+    assert list(resp.content) == [0, 100]
+
+    # A cap the grid is within leaves it as it is
+    resp = client.get("/api/world/map/cells?max_cells=15")
+    assert resp.content == node.latest["map"]["data"]
+
+    assert client.get("/api/world/map/cells?max_cells=many").status_code == 400
+    assert client.get("/api/world/map/cells?max_cells=-4").status_code == 400
+
+
+def test_world_cells_unknown_or_empty():
+    client = _make_client(_ApiNode())
+    # Declared, but no grid has come yet
+    assert client.get("/api/world/map/cells").status_code == 404
+    # 'odom' is an Odometry output, not an occupancy grid
+    assert client.get("/api/world/odom/cells").status_code == 404
 
 
 def test_occupancy_grid_ui_content_is_raw_grid_not_jpeg():
@@ -1003,9 +1136,13 @@ def test_occupancy_grid_ui_content_is_raw_grid_not_jpeg():
     assert content["frame_id"] == "map"
     assert content["width"] == 2
     assert content["resolution"] == 0.5
-    # data is the raw int8 grid, base64-encoded (not a rendered image)
-    assert list(_array.array("b", base64.b64decode(content["data"]))) == [0, 100, -1, 0]
-    json.dumps(content)  # JSON-safe
+    # data is the raw int8 grid (not a rendered image), which the API puts in
+    # JSON as base64
+    assert list(_array.array("b", content["data"])) == [0, 100, -1, 0]
+    from ros_sugar.ui_node.api_utils import content_to_jsonable
+
+    payload = json.loads(json.dumps(content_to_jsonable(content)))
+    assert list(_array.array("b", base64.b64decode(payload["data"]))) == [0, 100, -1, 0]
 
 
 def test_world_unknown_closes():

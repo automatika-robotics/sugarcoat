@@ -138,7 +138,6 @@ class FHApp:
             **session,
         )
         # Answer in the format of htmx 2, the version served from static/vendor.
-        # Set as an attribute: older FastHTML takes no such argument
         self.app.htmx4 = False  # pyright: ignore[reportAttributeAccessIssue]
         self.rt = self.app.route
 

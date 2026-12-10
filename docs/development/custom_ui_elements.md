@@ -265,6 +265,7 @@ The routes, all under `/api`:
 | `GET /api/routines`, `GET /api/routines/{name}` | The routines given to `enable_ui(routines=...)` and their latest state |
 | `POST /api/routines/{name}/{command}` | `start`, `pause`, `resume` or `abort` a routine; an abort takes an optional `{"reason": ...}`. `409` when the routine cannot take the command, with the Monitor's reason |
 | `WS /api/routines/{name}/state` | Follow a routine's state, pushed on connect and on every change |
-| `WS /api/world/{grid}` | An occupancy grid plus the declared point, pose, odometry and path outputs as overlay and path markers |
+| `WS /api/world/{grid}` | A map scene: the occupancy grid's metadata with a `version` and the address of its `cells`, plus the declared point, pose, odometry and path outputs as overlay and path markers |
+| `GET /api/world/{grid}/cells` | The grid's cells as gzip-encoded `int8`, row by row from the origin. `?max_cells=` asks for a coarser grid |
 
-The browser's input forms still submit over the FastHTML `/ws` route shown above, but its video, map and action-feedback panes are plain API clients of the WebSocket routes in this table.
+The browser's input forms still submit over the FastHTML `/ws` route shown above, but its video, map and action-feedback panes are plain API clients of the routes in this table.
