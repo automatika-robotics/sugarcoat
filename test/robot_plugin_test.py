@@ -519,12 +519,43 @@ def test_vendor_mapping_reaches_describe():
     assert mapping["grid"] == "occ_grid.yaml"
     assert mapping["cloud"] == "full_cloud.pcd"
     assert mapping["active_link"] == "active"
-    assert mapping["requires_root"] is True
+    # None of its commands starts with sudo.
+    assert mapping["requires_root"] is False
     assert mapping["host"] == "local"
     assert mapping["export"] is None
+    assert mapping["environments"] == {}
     # The keyword-dodging attribute name does not leak to the CLI.
     assert mapping["import"] == ["drmap", "unpack", "{path}"]
     assert "import_" not in mapping
+
+
+def test_vendor_mapping_declares_its_environment_arguments():
+    """A vendor tool with an indoor and an outdoor setting declares the
+    arguments for each, and they cross into the CLI as plain JSON."""
+    decl = VendorMapping(
+        start=["drmap", "mapping", "-n", "{name}"],
+        stop=["drmap", "stop_mapping"],
+        store="/var/opt/robot/data/maps",
+        environments={"indoor": ["-i"], "outdoor": ["-o"]},
+    )
+    spec = json.loads(json.dumps(decl.spec()))
+    assert spec["environments"] == {"indoor": ["-i"], "outdoor": ["-o"]}
+    # start itself is left as declared; the caller appends.
+    assert spec["start"] == ["drmap", "mapping", "-n", "{name}"]
+
+
+def test_vendor_mapping_derives_requires_root_from_its_commands():
+    """A command that starts with sudo marks the declaration as needing root.
+    A plugin states it only for a tool that escalates by itself."""
+    plain = {
+        "start": ["tool", "start", "{name}"],
+        "stop": ["tool", "stop"],
+        "store": "/maps",
+    }
+    assert VendorMapping(**plain).spec()["requires_root"] is False
+    escalating = VendorMapping(**plain, apply=["sudo", "tool", "apply", "{path}"])
+    assert escalating.spec()["requires_root"] is True
+    assert VendorMapping(**plain, requires_root=True).spec()["requires_root"] is True
 
 
 def test_native_mapping_reaches_describe():
