@@ -72,9 +72,6 @@ def _local_headers() -> List:
         *theme,
         # Map rendering
         Script(src=f"{_VENDOR}/easeljs-1.0.0.min.js"),
-        Script(src=f"{_VENDOR}/eventemitter2-6.4.9.js"),
-        Script(src=f"{_VENDOR}/roslib-1.4.1.min.js"),
-        Script(src=f"{_VENDOR}/ros2d-0.10.0.min.js"),
     ]
 
 
