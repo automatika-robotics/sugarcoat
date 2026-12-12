@@ -845,11 +845,12 @@ class Launcher:
         mounts = list(self._mounts)
         robot = self._robot_plugin
         if robot is not None and robot.base_frame and robot.base_height is not None:
+            # A child of the base frame (REP-120)
             mounts.append(
                 Mount(
-                    parent=robot.footprint_frame,
-                    child=robot.base_frame,
-                    xyz=(0.0, 0.0, robot.base_height),
+                    parent=robot.base_frame,
+                    child=robot.footprint_frame,
+                    xyz=(0.0, 0.0, -robot.base_height),
                 )
             )
         if not mounts:

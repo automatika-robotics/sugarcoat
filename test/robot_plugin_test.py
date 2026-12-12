@@ -2703,35 +2703,86 @@ class _StaticTransforms:
         self.transforms = transforms
 
 
-def test_the_launcher_places_the_base_frame_on_its_footprint(rclpy_context):
-    """The geometry is centred on the base frame, so the footprint is half the
-    robot's height below it: what Kompass's collision checking assumes, made
-    visible on TF for everything else."""
+def _box_robot(plugin_cls, size):
     import numpy as np
 
     from ros_sugar.config import RobotConfig, RobotGeometryType, RobotType
     from ros_sugar.config.robot import AngularCtrlLimits, LinearCtrlLimits
 
-    robot = MockPlugin(state_port=_free_port(), cmd_port=_free_port(), id="lite3")
+    robot = plugin_cls(state_port=_free_port(), cmd_port=_free_port(), id="lite3")
     robot.base_frame = "body"
     robot.robot_config = RobotConfig(
         model_type=RobotType.DIFFERENTIAL_DRIVE,
         geometry_type=RobotGeometryType.BOX,
-        geometry_params=np.array([0.61, 0.37, 0.4]),
+        geometry_params=np.array(size),
         ctrl_vx_limits=LinearCtrlLimits(max_vel=1.0, max_acc=2.5, max_decel=7.5),
         ctrl_omega_limits=AngularCtrlLimits(max_omega=1.5, max_acc=2.5, max_decel=4.0, max_ang=1.57),
     )
-    assert robot.base_height == 0.2
+    return robot
 
+
+def _published_footprint(robot):
     launcher = _launcher_with([])
     launcher.add_plugin(robot)
     launcher.monitor_node = _StaticTransforms()
     launcher._publish_mounts()
-
     (footprint,) = launcher.monitor_node.transforms
-    assert (footprint.header.frame_id, footprint.child_frame_id) == ("base_footprint", "body")
-    assert footprint.transform.translation.z == 0.2
+    return footprint
+
+
+def test_the_launcher_hangs_the_footprint_below_the_base_frame(rclpy_context):
+    """By default the geometry is taken as centred on the base frame, so the
+    footprint is half the robot's height below it: what Kompass's collision
+    checking assumes."""
+    robot = _box_robot(MockPlugin, [0.61, 0.37, 0.4])
+    assert robot.base_height == 0.2
+
+    footprint = _published_footprint(robot)
+    assert (footprint.header.frame_id, footprint.child_frame_id) == ("body", "base_footprint")
+    assert footprint.transform.translation.z == -0.2
     assert footprint.transform.rotation.w == 1.0
+
+
+def test_the_footprint_leaves_the_base_frame_its_odometry_parent(rclpy_context):
+    """The plugin's odometry stays the base frame's only parent, and the
+    footprint resolves from odom. As the base frame's parent, the footprint
+    was cut off the tree."""
+    import tf2_ros
+    from builtin_interfaces.msg import Time
+    from geometry_msgs.msg import TransformStamped
+    from rclpy.duration import Duration
+    from rclpy.time import Time as RosTime
+
+    buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10))
+    buffer.set_transform_static(
+        _published_footprint(_box_robot(MockPlugin, [0.61, 0.37, 0.4])), "launcher"
+    )
+    odom = TransformStamped()
+    odom.header.frame_id, odom.child_frame_id = "odom", "body"
+    odom.header.stamp = Time(sec=1)
+    odom.transform.translation.x, odom.transform.translation.z = 2.0, 0.2
+    odom.transform.rotation.w = 1.0
+    buffer.set_transform(odom, "plugin")
+
+    at = RosTime(seconds=1)
+    body = buffer.lookup_transform("odom", "body", at).transform.translation
+    footprint = buffer.lookup_transform("odom", "base_footprint", at).transform.translation
+    assert (body.x, body.z) == pytest.approx((2.0, 0.2))
+    assert (footprint.x, footprint.z) == pytest.approx((2.0, 0.0))
+
+
+def test_a_plugin_gives_the_real_base_height(rclpy_context):
+    """A base frame that is not the centre of the geometry, e.g. a size measured
+    from the floor to the robot's top: the plugin's own height is published."""
+
+    class FloorToTop(MockPlugin):
+        @property
+        def base_height(self):
+            return 0.58
+
+    robot = _box_robot(FloorToTop, [0.82, 0.43, 0.57])
+    assert robot.robot_config.height / 2 == 0.285
+    assert _published_footprint(robot).transform.translation.z == -0.58
 
 
 def test_a_robot_without_a_geometry_gets_no_footprint(rclpy_context):

@@ -681,8 +681,11 @@ class RobotPlugin(Plugin):
 
     @property
     def base_height(self) -> Optional[float]:
-        """Height of the base frame above the ground. Half the robot's height,
-        since the geometry is centred on the base frame. None without a geometry."""
+        """Height of the base frame above the ground, None without a geometry.
+
+        Half the robot's height by default, as if the geometry were centred on
+        the base frame. A plugin whose base frame sits elsewhere returns the
+        real height."""
         if self.robot_config is None:
             return None
         return self.robot_config.height / 2
