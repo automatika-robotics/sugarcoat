@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -518,12 +519,43 @@ def test_vendor_mapping_reaches_describe():
     assert mapping["grid"] == "occ_grid.yaml"
     assert mapping["cloud"] == "full_cloud.pcd"
     assert mapping["active_link"] == "active"
-    assert mapping["requires_root"] is True
+    # None of its commands starts with sudo.
+    assert mapping["requires_root"] is False
     assert mapping["host"] == "local"
     assert mapping["export"] is None
+    assert mapping["environments"] == {}
     # The keyword-dodging attribute name does not leak to the CLI.
     assert mapping["import"] == ["drmap", "unpack", "{path}"]
     assert "import_" not in mapping
+
+
+def test_vendor_mapping_declares_its_environment_arguments():
+    """A vendor tool with an indoor and an outdoor setting declares the
+    arguments for each, and they cross into the CLI as plain JSON."""
+    decl = VendorMapping(
+        start=["drmap", "mapping", "-n", "{name}"],
+        stop=["drmap", "stop_mapping"],
+        store="/var/opt/robot/data/maps",
+        environments={"indoor": ["-i"], "outdoor": ["-o"]},
+    )
+    spec = json.loads(json.dumps(decl.spec()))
+    assert spec["environments"] == {"indoor": ["-i"], "outdoor": ["-o"]}
+    # start itself is left as declared; the caller appends.
+    assert spec["start"] == ["drmap", "mapping", "-n", "{name}"]
+
+
+def test_vendor_mapping_derives_requires_root_from_its_commands():
+    """A command that starts with sudo marks the declaration as needing root.
+    A plugin states it only for a tool that escalates by itself."""
+    plain = {
+        "start": ["tool", "start", "{name}"],
+        "stop": ["tool", "stop"],
+        "store": "/maps",
+    }
+    assert VendorMapping(**plain).spec()["requires_root"] is False
+    escalating = VendorMapping(**plain, apply=["sudo", "tool", "apply", "{path}"])
+    assert escalating.spec()["requires_root"] is True
+    assert VendorMapping(**plain, requires_root=True).spec()["requires_root"] is True
 
 
 def test_native_mapping_reaches_describe():
@@ -3267,3 +3299,81 @@ def test_native_mapping_answers_the_same_question(tmp_path):
     store = _make_map_store(tmp_path, "room-20260101-100000", ["occ_grid.yaml"])
     decl = NativeMapping(cloud="lidar", store=store)
     assert decl.active_grid_path().endswith("occ_grid.yaml")
+
+
+# --- CPU placement ---------------------------------------------------------
+
+
+def _allowed_cpus_of_child() -> str:
+    out = subprocess.run(["cat", "/proc/self/status"], capture_output=True, text=True)
+    return next(line.split()[1] for line in out.stdout.splitlines()
+                if line.startswith("Cpus_allowed_list"))
+
+
+class _PlacedPlugin(MockPlugin):
+    """Records the CPUs of what it starts from ``on_attached``."""
+
+    def on_attached(self, node, bus) -> None:
+        self.seen = {"attach": os.sched_getaffinity(0)}
+
+        def worker():
+            self.seen["thread"] = os.sched_getaffinity(0)
+            self.seen["process"] = _allowed_cpus_of_child()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+
+
+def test_cpus_must_be_core_numbers():
+    plugin = MockPlugin()
+    assert plugin.cpus is None
+    plugin.cpus = [5, 4, 4]
+    assert plugin.cpus == [4, 5]
+    plugin.cpus = None
+    assert plugin.cpus is None
+    for bad in ([], ["4"], [-1], [True], "4-5"):
+        with pytest.raises(ValueError):
+            plugin.cpus = bad
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="needs two CPUs")
+def test_what_the_host_starts_runs_on_the_plugin_cpus():
+    caller = os.sched_getaffinity(0)
+    cpu = min(caller)
+    plugin = _PlacedPlugin()
+    plugin.cpus = [cpu]
+    host = RobotPluginHost(plugin, node=None, bus=InProcessFeedbackBus())
+    host.open()
+    try:
+        assert plugin.seen["attach"] == {cpu}
+        assert plugin.seen["thread"] == {cpu}
+        assert plugin.seen["process"] == str(cpu)
+        # The launcher's own thread, and what it starts later, stay put
+        assert os.sched_getaffinity(0) == caller
+    finally:
+        host.close()
+
+
+def test_a_plugin_without_cpus_runs_where_the_launcher_does():
+    caller = os.sched_getaffinity(0)
+    plugin = _PlacedPlugin()
+    host = RobotPluginHost(plugin, node=None, bus=InProcessFeedbackBus())
+    host.open()
+    try:
+        assert plugin.seen["thread"] == caller
+    finally:
+        host.close()
+
+
+def test_cpus_the_machine_lacks_leave_the_plugin_running():
+    caller = os.sched_getaffinity(0)
+    plugin = _PlacedPlugin()
+    plugin.cpus = [100000]
+    host = RobotPluginHost(plugin, node=None, bus=InProcessFeedbackBus())
+    host.open()
+    try:
+        assert plugin.seen["thread"] == caller
+        assert os.sched_getaffinity(0) == caller
+    finally:
+        host.close()

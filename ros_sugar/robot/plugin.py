@@ -18,7 +18,7 @@ import inspect
 import json
 import re
 import threading
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Union
 
 import msgpack
 from attrs import define, field
@@ -26,6 +26,7 @@ from rclpy.logging import get_logger
 from rclpy.serialization import deserialize_message, serialize_message
 
 from ..config import BaseAttrs, RobotConfig, StrEnum
+from ..utils import check_cpus, run_on_cpus
 from .bus import LOGGER_NAME, BusHandle, FeedbackBus, SocketFeedbackBus
 from .command import CommandSpec, RobotCommand
 from .feedback import Feedback, FeedbackSpec
@@ -217,6 +218,21 @@ class Plugin:
         # launcher at bringup; empty everywhere else. See ``requested_feedbacks``.
         self._requested_feedbacks: FrozenSet[str] = frozenset()
         self._requested_commands: FrozenSet[str] = frozenset()
+        self._cpus: Optional[List[int]] = None
+
+    @property
+    def cpus(self) -> Optional[List[int]]:
+        """CPU cores the plugin's own work runs on, or ``None`` to leave it
+        where the launcher runs.
+
+        Covers the threads and processes the plugin starts when the launcher
+        opens it.
+        """
+        return self._cpus
+
+    @cpus.setter
+    def cpus(self, cpus: Optional[Iterable[int]]) -> None:
+        self._cpus = check_cpus(cpus, f"Plugin '{self.id}'")
 
     # identity
     @property
@@ -802,6 +818,14 @@ class RobotPluginHost:
         if self._owns_bus:
             self.bus.start()
 
+        with run_on_cpus(self.plugin.cpus, f"Plugin '{self.plugin.id}'"):
+            self._open_plugin()
+
+        self._active = True
+
+    def _open_plugin(self) -> None:
+        """Open the plugin's side of the host. Everything it starts runs on the
+        plugin's ``cpus``."""
         # Open every non-ROS transport (ROS transports are handled by the
         # component's own pub/sub machinery).
         for transport in self.plugin.transports.values():
@@ -833,8 +857,6 @@ class RobotPluginHost:
         # Author hook for any robot-specific host-side setup (binding a
         # RosServiceTransport client, registering with an external service).
         self.plugin.on_attached(self.node, self.bus)
-
-        self._active = True
 
     def close(self) -> None:
         """Tear the plugin down host-side. Idempotent."""

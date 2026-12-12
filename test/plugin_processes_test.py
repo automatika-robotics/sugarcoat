@@ -157,6 +157,21 @@ def test_demand_unions_across_components():
     assert plugin.requested_feedbacks == frozenset({"scan_front", "scan_back"})
 
 
+def test_demand_counts_what_only_the_ui_shows_and_sends():
+    """The UI node reads the UI's outputs and publishes its inputs, so a
+    feedback only the UI shows and a command only the UI sends are used too."""
+    plugin = _DriverPlugin()
+    launcher = _launcher_with(plugin, [])
+    launcher.enable_ui(
+        inputs=[Topic(name="processes_cmd_vel", msg_type="Twist", use_plugin=True)],
+        outputs=[Topic(name="scan_front", msg_type="LaserScan", use_plugin=True)],
+    )
+    launcher._resolve_plugin_demand()
+
+    assert plugin.requested_feedbacks == frozenset({"scan_front"})
+    assert plugin.requested_commands == frozenset({"processes_cmd_vel"})
+
+
 def test_topics_not_bound_to_a_plugin_are_ignored():
     plugin = _DriverPlugin()
     comp = _FakeComponent(
@@ -780,3 +795,41 @@ def test_topic_clashes_are_found_in_the_launcher_namespace():
     launcher._check_feedback_topic_clashes({plugin.id: [("odom", "/feedback_odom")]})
     with pytest.raises(ValueError, match="'/robot/feedback_odom'"):
         launcher._check_feedback_topic_clashes({plugin.id: [("odom", "feedback_odom")]})
+
+
+# --- CPU placement -------------------------------------------------------
+
+
+def _driver_prefix(plugin):
+    comp = _FakeComponent(
+        "a", in_topics=[Topic(name="scan_front", msg_type="LaserScan", use_plugin=True)]
+    )
+    launcher = _launcher_with(plugin, [comp])
+    launcher._resolve_plugin_demand()
+    launcher._launch_plugin_processes(plugin)
+    (node,) = [e for e in launcher._description.entities
+               if isinstance(e, NodeLaunchAction)]
+    from launch.substitutions import TextSubstitution
+
+    # Without a prefix, launch falls back to its global `launch-prefix`
+    text = [sub.text for sub in node.process_description.prefix or []
+            if isinstance(sub, TextSubstitution)]
+    return "".join(text) or None
+
+
+def test_drivers_run_on_the_plugin_cpus(driver_installed, monkeypatch):
+    monkeypatch.setattr("ros_sugar.utils.which", lambda cmd, **kw: "/usr/bin/" + cmd)
+    plugin = _DriverPlugin()
+    plugin.cpus = [5, 4]
+    assert _driver_prefix(plugin) == "taskset -c 4,5"
+
+
+def test_drivers_of_a_plugin_without_cpus_get_no_prefix(driver_installed):
+    assert _driver_prefix(_DriverPlugin()) is None
+
+
+def test_drivers_still_start_without_taskset(driver_installed, monkeypatch):
+    monkeypatch.setattr("ros_sugar.utils.which", lambda cmd, **kw: None)
+    plugin = _DriverPlugin()
+    plugin.cpus = [4]
+    assert _driver_prefix(plugin) is None

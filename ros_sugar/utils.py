@@ -2,7 +2,9 @@ import inspect
 from enum import IntEnum as BaseIntEnum
 from functools import wraps
 import json
-from typing import Any, Callable, List, Union, TypeVar, Optional, Dict, Tuple
+import contextlib
+from shutil import which
+from typing import Any, Callable, Iterable, List, Union, TypeVar, Optional, Dict, Tuple
 from typing import get_args, get_origin
 
 from rclpy.action import ActionClient, ActionServer
@@ -497,3 +499,71 @@ def destroy_action_entities(node: Node) -> None:
             logger.error(
                 f"Failed to destroy an action entity of node '{node.get_name()}': {e}"
             )
+
+
+def check_cpus(cpus: Optional[Iterable[int]], owner: str) -> Optional[List[int]]:
+    """Validate a list of CPU cores to run something on.
+
+    :param cpus: Core numbers, or ``None`` for no placement
+    :param owner: What asks for them, for the error message
+    :raises ValueError: If ``cpus`` is not a non-empty list of core numbers
+    :return: The cores, sorted and distinct, or ``None``
+    """
+    if cpus is None:
+        return None
+    values = list(cpus)
+    if not values or any(
+        isinstance(c, bool) or not isinstance(c, int) or c < 0 for c in values
+    ):
+        raise ValueError(
+            f"{owner}: cpus must be a non-empty list of core numbers, such as "
+            f"[4] or [4, 5]; got {cpus!r}"
+        )
+    return sorted(set(values))
+
+
+def cpus_launch_prefix(cpus: Optional[List[int]], owner: str) -> Optional[str]:
+    """Launch prefix that starts a process on ``cpus``.
+
+    :param cpus: Cores from `check_cpus`, or ``None``
+    :param owner: What asks for them, for the warning
+    :return: A ``taskset`` prefix, or ``None`` when there is nothing to place or
+        ``taskset`` is not installed
+    """
+    if not cpus:
+        return None
+    if which("taskset") is None:
+        logger.warning(
+            f"{owner} asks for CPUs {cpus}, but 'taskset' is not installed "
+            "(util-linux), so its processes run on the launcher's CPUs."
+        )
+        return None
+    return "taskset -c " + ",".join(str(c) for c in cpus)
+
+
+@contextlib.contextmanager
+def run_on_cpus(cpus: Optional[List[int]], owner: str):
+    """Run the block with the calling thread on ``cpus``.
+
+    CPU affinity belongs to a thread, and every thread or process it starts
+    inherits it.
+
+    :param cpus: Cores from `check_cpus`, or ``None`` to change nothing
+    :param owner: What asks for them, for the warning
+    """
+    previous = None
+    if cpus:
+        try:
+            previous = os.sched_getaffinity(0)
+            os.sched_setaffinity(0, cpus)
+        except (AttributeError, OSError, ValueError) as e:
+            previous = None
+            logger.warning(
+                f"{owner} cannot run on CPUs {cpus}: {e}. "
+                "It runs on the launcher's CPUs instead."
+            )
+    try:
+        yield
+    finally:
+        if previous is not None:
+            os.sched_setaffinity(0, previous)

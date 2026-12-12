@@ -11,27 +11,26 @@ function persistForm(form) {
     }
 }
 
-// Toggle Theme Button
-function toggleTheme() {
-    // Default to dark theme
-    document.documentElement.classList.toggle('light');
+// custom.css styles the light look under html.light and the theme library its
+// dark one under html.dark, so the page carries exactly one of the two classes
+function setTheme(light) {
     const html = document.documentElement;
-    if (html.classList.contains('dark')) {
-        html.classList.remove('dark');
-        localStorage.setItem('theme', 'light');
-    } else {
-        html.classList.add('dark');
-        localStorage.setItem('theme', 'dark');
-    }
+    html.classList.toggle('light', light);
+    html.classList.toggle('dark', !light);
 }
 
-// Initial theme check
+// Toggle Theme Button
+function toggleTheme() {
+    const light = !document.documentElement.classList.contains('light');
+    setTheme(light);
+    localStorage.setItem('theme', light ? 'light' : 'dark');
+}
+
+// Initial theme check. The look the user chose, or one the system prefers
 (function () {
     const saved = localStorage.getItem('theme');
-    if (saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
-        document.documentElement.classList.add('dark');
-    }
-})()
+    setTheme(saved ? saved === 'light' : !window.matchMedia('(prefers-color-scheme: dark)').matches);
+})();
 
 
 // Toggle Fullscreen Mode

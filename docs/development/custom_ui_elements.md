@@ -14,6 +14,8 @@ The flow:
 2. The Launcher serializes the registrations and passes them to the UI node.
 3. The UI node deserializes and loads them at runtime.
 
+A package can extend the UI in two more ways, registered the same way: [routes of its own in the API](#adding-routes-to-the-api) and [static files for the page](#adding-static-files-to-the-browser-ui).
+
 ## Step 1: Write Element Functions
 
 ### Output Elements
@@ -40,7 +42,7 @@ def _log_my_data_element(logging_card, output, data_src: str):
 def output_element(
     logging_card,          # FastHTML container to append to
     output: Any,           # The deserialized callback output
-    data_src: str,         # Source label (e.g. "info", "user", "robot")
+    data_src: str,         # Source of the line: "info", "user", "robot", or the name of the component that published it
 ) -> FT:
     """Return the logging_card with new content appended."""
 ```
@@ -191,6 +193,57 @@ UI_EXTENSIONS["my_package"] = augment_ui
 
 No further configuration is needed — the Launcher picks up the extension automatically when the package is imported.
 
+## Adding Routes to the API
+
+A package can add routes of its own to the UI node's API, such as a WebSocket for something its components do that the generic routes do not cover. Register a function in `UI_ROUTES`, beside `UI_EXTENSIONS`. The function is called once in the UI node's process with the UI node, and returns Starlette routes:
+
+```python
+# my_package/ui_routes.py
+from starlette.responses import JSONResponse
+from starlette.routing import Route, WebSocketRoute
+
+
+def routes(ui_node):
+    async def status(request):
+        return JSONResponse({"outputs": [topic.name for topic in ui_node.in_topics]})
+
+    async def talk(websocket):
+        await websocket.accept()
+        ...
+
+    return [Route("/status", status, methods=["GET"]), WebSocketRoute("/talk", talk)]
+```
+
+```python
+# my_package/ros.py (or __init__.py)
+from ros_sugar import UI_ROUTES
+from .ui_routes import routes
+
+UI_ROUTES["my_package"] = routes
+```
+
+- The routes are served under the package's name: `/status` above is reached at `/api/my_package/status`. The name may hold letters, digits, `_` and `-`.
+- They are under the same guards as the routes of the API itself: the same-origin check, the API keys and the session of the robot's own page. A WebSocket counts as a command, so it needs a key with the `command` scope.
+- They are served with `enable_ui(serve_browser=False)` too, as they are part of the API.
+- `ui_node.system_info["components"]` holds the components of the recipe by name, each with its `in_topics` and `out_topics`.
+- The function has to be at the top level of an importable module, as the Launcher passes its path to the UI node. If it cannot be imported or raises, an error is logged and the package's routes are left out; the rest of the API is served.
+
+## Adding Static Files to the Browser UI
+
+A package can also give the browser UI static files, such as a script for one of its elements. Register a folder and the names of the scripts in it that the page loads in `UI_STATIC`:
+
+```python
+# my_package/ros.py (or __init__.py)
+from pathlib import Path
+from ros_sugar import UI_STATIC
+
+UI_STATIC["my_package"] = (Path(__file__).parent / "static", ["talk.js"])
+```
+
+- The folder is served under `/ext/my_package/`, and each named script is added to the head of the page.
+- The other files of the folder can be fetched from that address, such as a module one of the scripts loads. Nothing outside the folder is served.
+- Static files are only served with the browser UI.
+
 ## What the API Serves
 
 `enable_ui()` always starts a Starlette JSON/WebSocket API on the UI node; the FastHTML browser is mounted on top of it and is optional (`enable_ui(serve_browser=False)` serves the API alone and needs only `starlette` and `uvicorn`). Third-party front-ends and scripts talk to the API, never to the browser elements, so a custom type has to be presentable there regardless of what it registers in `UI_EXTENSIONS`:
@@ -212,6 +265,7 @@ The routes, all under `/api`:
 | `GET /api/routines`, `GET /api/routines/{name}` | The routines given to `enable_ui(routines=...)` and their latest state |
 | `POST /api/routines/{name}/{command}` | `start`, `pause`, `resume` or `abort` a routine; an abort takes an optional `{"reason": ...}`. `409` when the routine cannot take the command, with the Monitor's reason |
 | `WS /api/routines/{name}/state` | Follow a routine's state, pushed on connect and on every change |
-| `WS /api/world/{grid}` | An occupancy grid plus the declared point, pose, odometry and path outputs as overlay and path markers |
+| `WS /api/world/{grid}` | A map scene: the occupancy grid's metadata with a `version` and the address of its `cells`, plus the declared point, pose, odometry and path outputs as overlay and path markers |
+| `GET /api/world/{grid}/cells` | The grid's cells as gzip-encoded `int8`, row by row from the origin. `?max_cells=` asks for a coarser grid |
 
-The browser's input forms still submit over the FastHTML `/ws` route shown above, but its video, map and action-feedback panes are plain API clients of the WebSocket routes in this table.
+The browser's input forms still submit over the FastHTML `/ws` route shown above, but its video, map and action-feedback panes are plain API clients of the routes in this table.

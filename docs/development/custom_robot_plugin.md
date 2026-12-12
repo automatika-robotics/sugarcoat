@@ -634,6 +634,22 @@ Namespacing covers the feedback bus, not the ROS graph. If your plugin uses a
 be told which topic each reads, usually with a constructor argument.
 ```
 
+## Placing a Plugin on CPU Cores
+
+Set `cpus` to run a plugin's own work on chosen cores. It covers what the plugin
+starts when the launcher opens it, such as camera decoders, and the driver
+processes from `required_processes()`. Components are placed with their own
+`cpus`.
+
+```python
+plugin = MyRobotPlugin()
+plugin.cpus = [4]           # the plugin and its drivers
+controller.cpus = [5]       # a component, multiprocess launch
+```
+
+Driver processes are started with `taskset`, from util-linux. Without it they
+run on the launcher's cores, and the launcher logs a warning.
+
 ## How Replacement Works
 
 During component activation, for every input topic the plugin provides a

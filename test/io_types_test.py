@@ -922,7 +922,7 @@ def test_grid_ui_content():
     assert content["frame_id"] == "map"
     assert content["width"] == 3
     assert content["height"] == 2
-    decoded = np.frombuffer(base64.b64decode(content["data"]), dtype=np.int8)
+    decoded = np.frombuffer(content["data"], dtype=np.int8)
     np.testing.assert_array_equal(decoded, data)
 
 

@@ -1755,6 +1755,13 @@ class Monitor(Node):
                         action.executable = partial(
                             method, *action._args, **action._kwargs
                         )
+                    # Any action with fallback is routed here and for failed
+                    # actions, fallback is run from here in their place
+                    fallback = getattr(action, "fallback", None)
+                    if fallback and getattr(action, "on_fail", None) == "fallback":
+                        self.__route_routine_action(action)
+                        fallback.set_host(self)
+                        self.__route_routine_action(fallback)
                     # register action to the event
                     event.register_actions(action)
                 _register(event)

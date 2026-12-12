@@ -1,17 +1,31 @@
 /**
  * ros_maps.js
- * - Handles Map Visualization with ROS2DJS.
+ * - Handles Map Visualization with EaselJS.
  * - Automatically reconnects maps after HTMX DOM swaps.
  */
 
 // State to track if we are in "Publish Point" mode
 const mapInteractionState = {}; // { topicName: { isPublishing: boolean, btn: HTMLElement } }
 
-// Registry of active map connections: topicName -> { ws, resizeObserver, viewer, mapInfo, mapHeader }
-// Persists across DOM swaps so we can clean up old resources and restore state to new elements.
+// Registry of active map connections:
+// topicName -> { ws, resizeObserver, listeners, viewer, reconnectTimer }
+// Persists across DOM swaps so we can clean up the resources of a replaced element.
 const mapConnections = new Map();
 
 const MAX_MAP_RETRIES = 10;
+
+// The grid is drawn from a pyramid of tiles. Level 0 has a texel per cell and
+// each level above halves the resolution. A redraw draws only the tiles in
+// view, from the level that matches the zoom, so what it costs follows the
+// size of the canvas and not the size of the map.
+const MAP_TILE_SIZE = 512; // texels on a tile's side
+const MAP_TILE_LIMIT = 64; // painted tiles kept, about 1 MB each
+// A cell is unknown (0), free (1) or occupied (2). The numbers rank them. A
+// texel that stands for several cells shows the highest of them, so a wall
+// stays visible however far the map is zoomed out. The shades are ABGR words.
+const MAP_SHADES = new Uint32Array([0xFF7F7F7F, 0xFFFFFFFF, 0xFF000000]);
+// Canvas pixels drawn around a marker's bounds, for its shadow and soft edges
+const MAP_MARKER_MARGIN = 8;
 
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -57,8 +71,15 @@ function ensureMapConnections() {
     // Initialize maps that are present in DOM but not yet connected
     mapElements.forEach((container) => {
         if (!container.id) return;
-        // Skip if this exact DOM element already has a viewer (no swap happened)
-        if (container.mapViewer) return;
+        if (container.mapViewer) {
+            // This exact DOM element already has a viewer (no swap happened):
+            // only reopen its stream, if hiding the page closed it
+            const conn = mapConnections.get(container.id);
+            if (conn && !conn.ws && document.visibilityState === "visible") {
+                conn.ws = connectMapWebSocket(container, 0);
+            }
+            return;
+        }
 
         // A swap happened: the old element was replaced. Clean up old connection and re-init.
         const oldConn = mapConnections.get(container.id);
@@ -79,9 +100,9 @@ function ensureMapConnections() {
 
 
 /**
- * Cleans up resources for a single map connection.
+ * Closes the stream of a map connection, without reconnecting.
  */
-function cleanupMapConnection(id, conn) {
+function closeMapSocket(conn) {
     try {
         if (conn.ws) {
             conn.ws.onclose = null;
@@ -89,23 +110,37 @@ function cleanupMapConnection(id, conn) {
             conn.ws.close();
         }
     } catch (e) { /* ignore */ }
-    try {
-        if (conn.resizeObserver) conn.resizeObserver.disconnect();
-    } catch (e) { /* ignore */ }
-    try {
-        if (conn.reconnectTimer) clearTimeout(conn.reconnectTimer);
-    } catch (e) { /* ignore */ }
+    conn.ws = null;
+    if (conn.reconnectTimer) clearTimeout(conn.reconnectTimer);
+    conn.reconnectTimer = null;
 }
 
 
 /**
- * Closes all map connections (used on page hide/unload).
+ * Cleans up resources for a single map connection whose element is gone.
+ */
+function cleanupMapConnection(id, conn) {
+    closeMapSocket(conn);
+    try {
+        if (conn.resizeObserver) conn.resizeObserver.disconnect();
+    } catch (e) { /* ignore */ }
+    // The stage listens on the window and polls for hovers, as our own
+    // interactions listen on the window: unless all of it is let go the stage
+    // and its tiles are never freed
+    conn.listeners.abort();
+    conn.viewer.scene.enableMouseOver(0);
+    conn.viewer.scene.enableDOMEvents(false);
+}
+
+
+/**
+ * Closes the streams of all maps (used on page hide/unload). The viewers stay,
+ * and ensureMapConnections reopens their streams when the page is shown again.
  */
 function closeAllMapConnections() {
-    for (const [id, conn] of mapConnections) {
-        cleanupMapConnection(id, conn);
+    for (const conn of mapConnections.values()) {
+        closeMapSocket(conn);
     }
-    mapConnections.clear();
 }
 
 // --- GLOBAL FUNCTIONS (called from Python-generated onclick attributes) ---
@@ -116,6 +151,7 @@ function zoomMap(topicName, zoomFactor) {
 
     const viewer = container.mapViewer;
     applyZoom(viewer, zoomFactor, null); // Null center means zoom to center of view
+    redrawMap(container);
 }
 
 function readClickedPointTarget(form) {
@@ -291,6 +327,7 @@ function saveMapSettings(topicName) {
         if (container && container.paths) {
             Object.values(container.paths).forEach(p => p.graphics.clear());
         }
+        if (container && container.mapViewer) redrawMap(container);
     }
 
     if (modal) modal.style.display = 'none';
@@ -366,38 +403,29 @@ function initVisualSettingsObserver(mapId) {
     selector._hasObserver = true;
 }
 
-function initSingleMap(container, attempt = 0) {
+function initSingleMap(container) {
     const topicName = container.id;
     if (!topicName) return;
-
-    // Restore cached map metadata from a previous connection (survives DOM swaps)
-    const oldConn = mapConnections.get(topicName);
-    const cachedMapInfo = oldConn ? oldConn.mapInfo : null;
-    const cachedMapHeader = oldConn ? oldConn.mapHeader : null;
+    container.topicName = topicName;
 
     // --- Setup Viewer ---
-    const viewer = new ROS2D.Viewer({
-        divID: topicName,
-        width: 1, height: 1,
-        background: '#7f7f7f'
-    });
+    // The canvas, the EaselJS stage that draws on it and the canvas' size in
+    // physical pixels. Nothing draws the stage on a timer: redrawMap() does
+    // when something changes
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    canvas.style.background = '#7f7f7f';
+    canvas.style.display = 'block';
+    container.appendChild(canvas);
+    const viewer = { scene: new createjs.Stage(canvas), width: 1, height: 1 };
 
     viewer.scene.enableMouseOver(10); // Check for hovers 10 times per second
 
     container.mapViewer = viewer;
 
-    const canvas = viewer.scene.canvas;
-    canvas.style.display = 'block';
     const ctx = canvas.getContext("2d");
     if (ctx) ctx.imageSmoothingEnabled = false;
-
-    // --- Setup Mock ROS ---
-    const mockRos = new EventEmitter2();
-    mockRos.callOnConnection = () => { };
-    mockRos.send = () => { };
-    mockRos.connect = () => { };
-    mockRos.close = () => { };
-    mockRos.isConnected = true;
 
     // --- Setup Layers to allow adding markers on the map ---
     const mapGroup = new createjs.Container(); // The main wrapper
@@ -405,38 +433,24 @@ function initSingleMap(container, attempt = 0) {
     viewer.scene.addChild(mapGroup);
 
     // Layer 1: The Map (Bottom)
-    const mapLayer = new createjs.Container();
-    mapGroup.addChild(mapLayer);
+    // In map image pixels: one unit is a cell, (0, 0) the map's top-left.
+    // layGridTiles fills it with the tiles each redraw needs
+    const gridLayer = new createjs.Container();
+    container.mapGrid = { layer: gridLayer, levels: null, tiles: new Map() };
+    mapGroup.addChild(gridLayer);
 
     // Layer 2: The Overlays (Top)
     // Anything added here will ALWAYS be drawn on top of the map
     const overlayLayer = new createjs.Container();
     container.overlayLayer = overlayLayer;
+    container.mapDrawn = new Map();
     mapGroup.addChild(overlayLayer);
 
+    const ws = connectMapWebSocket(container, 0);
 
-    // --- Setup Grid Client ---
-    const gridClient = new ROS2D.OccupancyGridClient({
-        ros: mockRos,
-        rootObject: mapLayer, // RENDER MAP INTO THE BOTTOM LAYER
-        topic: topicName,
-        continuous: false
-    });
-    container.mapGridClient = gridClient;
-
-    gridClient.on('change', () => {
-        requestAnimationFrame(() => resizeMap(container));
-    });
-
-    // Restore cached metadata so overlays/paths render immediately on reconnect
-    if (cachedMapInfo) container.mapInfo = cachedMapInfo;
-    if (cachedMapHeader) container.mapHeader = cachedMapHeader;
-
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/api/world/${topicName}`;
-    const ws = connectMapWebSocket(container, wsUrl, mockRos, topicName, 0);
-
-    setupInteractions(viewer, container);
+    // Aborted on cleanup, to drop the listeners the interactions put on the window
+    const listeners = new AbortController();
+    setupInteractions(viewer, container, listeners.signal);
     const resizeObserver = new ResizeObserver(() => resizeMap(container));
     resizeObserver.observe(container);
 
@@ -444,11 +458,325 @@ function initSingleMap(container, attempt = 0) {
     mapConnections.set(topicName, {
         ws: ws,
         resizeObserver: resizeObserver,
+        listeners: listeners,
         viewer: viewer,
-        mapInfo: cachedMapInfo,
-        mapHeader: cachedMapHeader,
         reconnectTimer: null,
     });
+}
+
+
+/**
+ * Reads the occupancy data of a grid (a byte a cell, row-major from the map's
+ * bottom row) into the levels of its pyramid: each { cells, width, height },
+ * the cells ranked as MAP_SHADES has them. Level 0 has the grid's own
+ * resolution and each next level half of the one before, down to a single
+ * texel, so that any zoom has a level to draw from.
+ */
+function decodeGridLevels(data, width, height) {
+    let cells = new Uint8Array(width * height);
+    for (let i = 0; i < cells.length; i++) {
+        // 100 is occupied, 0 is free, the rest unknown
+        const value = data[i];
+        cells[i] = value === 100 ? 2 : (value === 0 ? 1 : 0);
+    }
+    const levels = [{ cells: cells, width: width, height: height }];
+    while (width > 1 || height > 1) {
+        const pooledWidth = Math.ceil(width / 2);
+        const pooledHeight = Math.ceil(height / 2);
+        const pooled = new Uint8Array(pooledWidth * pooledHeight);
+        for (let y = 0; y < height; y++) {
+            const row = y * width;
+            const pooledRow = (y >> 1) * pooledWidth;
+            for (let x = 0; x < width; x++) {
+                const rank = cells[row + x];
+                if (rank > pooled[pooledRow + (x >> 1)]) pooled[pooledRow + (x >> 1)] = rank;
+            }
+        }
+        levels.push({ cells: pooled, width: pooledWidth, height: pooledHeight });
+        cells = pooled;
+        width = pooledWidth;
+        height = pooledHeight;
+    }
+    return levels;
+}
+
+
+/**
+ * Paints one tile of a pyramid level, as a bitmap for the grid layer.
+ */
+function paintGridTile(level, col, row) {
+    const left = col * MAP_TILE_SIZE;
+    const top = row * MAP_TILE_SIZE;
+    // A texel more than its share where there is one: neighbours overlap,
+    // and no seam shows between them at any zoom
+    const width = Math.min(MAP_TILE_SIZE + 1, level.width - left);
+    const height = Math.min(MAP_TILE_SIZE + 1, level.height - top);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    const image = ctx.createImageData(width, height);
+    const pixels = new Uint32Array(image.data.buffer);
+    for (let y = 0; y < height; y++) {
+        // The image's rows run down, the grid's run up
+        const cellsRow = (level.height - 1 - (top + y)) * level.width + left;
+        const pixelsRow = y * width;
+        for (let x = 0; x < width; x++) {
+            pixels[pixelsRow + x] = MAP_SHADES[level.cells[cellsRow + x]];
+        }
+    }
+    ctx.putImageData(image, 0, 0);
+    return new createjs.Bitmap(canvas);
+}
+
+
+/**
+ * The box around the corners of a rectangle, once `transform` has taken each
+ * of them to another space (the canvas, the grid...).
+ */
+function cornersBox(x, y, width, height, transform) {
+    const corners = [[x, y], [x + width, y], [x, y + height], [x + width, y + height]]
+        .map(([cornerX, cornerY]) => transform(cornerX, cornerY));
+    const xs = corners.map(c => c.x);
+    const ys = corners.map(c => c.y);
+    return {
+        left: Math.min(...xs), top: Math.min(...ys),
+        right: Math.max(...xs), bottom: Math.max(...ys),
+    };
+}
+
+
+/**
+ * Puts on the grid layer the tiles the view needs: those in sight, from the
+ * coarsest level whose texels are no smaller than a screen pixel.
+ */
+function layGridTiles(container) {
+    const { layer, levels, tiles } = container.mapGrid;
+    layer.removeAllChildren();
+    if (!levels) return;
+
+    // Screen pixels to a cell, whatever scales the stage and its groups carry
+    const toCanvas = layer.getConcatenatedMatrix();
+    const pixelsPerCell = Math.hypot(toCanvas.a, toCanvas.b);
+    const index = Math.min(
+        levels.length - 1, Math.max(0, Math.ceil(-Math.log2(pixelsPerCell)))
+    );
+    const level = levels[index];
+    const cellsPerTexel = 2 ** index;
+    // Levels are pooled from the grid's first row, the image's bottom one: a
+    // level whose height is not a whole number of texels starts above the image
+    const levelTop = levels[0].height - level.height * cellsPerTexel;
+
+    // The view in cells, and the tiles of the level it takes in
+    const canvas = container.mapViewer.scene.canvas;
+    const toCells = toCanvas.clone().invert();
+    const view = cornersBox(0, 0, canvas.width, canvas.height, (x, y) => toCells.transformPoint(x, y));
+    const tileCells = MAP_TILE_SIZE * cellsPerTexel; // cells on a tile's side
+    const firstCol = Math.max(0, Math.floor(view.left / tileCells));
+    const lastCol = Math.min(Math.ceil(level.width / MAP_TILE_SIZE) - 1, Math.floor(view.right / tileCells));
+    const firstRow = Math.max(0, Math.floor((view.top - levelTop) / tileCells));
+    const lastRow = Math.min(Math.ceil(level.height / MAP_TILE_SIZE) - 1, Math.floor((view.bottom - levelTop) / tileCells));
+
+    for (let row = firstRow; row <= lastRow; row++) {
+        for (let col = firstCol; col <= lastCol; col++) {
+            const key = `${index}/${col}/${row}`;
+            let tile = tiles.get(key);
+            if (tile) {
+                tiles.delete(key);
+            } else {
+                tile = paintGridTile(level, col, row);
+                tile.x = col * tileCells;
+                tile.y = levelTop + row * tileCells;
+                tile.scaleX = cellsPerTexel;
+                tile.scaleY = cellsPerTexel;
+            }
+            tiles.set(key, tile); // the last used are the last listed
+            layer.addChild(tile);
+        }
+    }
+
+    // Forget the tiles that went unused the longest
+    for (const key of tiles.keys()) {
+        if (tiles.size <= MAP_TILE_LIMIT) break;
+        tiles.delete(key);
+    }
+}
+
+
+/**
+ * Asks for the map to be drawn again. Whatever changes what it shows calls 
+ * this, and the calls made within one frame end in one drawing.
+ *
+ * As little of the canvas as possible is painted. Given the marker that 
+ * changed, only the area it left and the one it takes.
+ */
+function redrawMap(container, marker) {
+    const change = pendingMapChange(container);
+    if (marker && marker.getBounds()) change.markers.add(marker);
+    else change.all = true;
+}
+
+
+/**
+ * Moves the view by whole canvas pixels. What is drawn is moved with it, and
+ * only the strips that come into view are painted.
+ */
+function panMap(container, dx, dy) {
+    const scene = container.mapViewer.scene;
+    scene.x += dx;
+    scene.y += dy;
+    const change = pendingMapChange(container);
+    change.dx += dx;
+    change.dy += dy;
+}
+
+
+/**
+ * What changed on the map since it was last drawn. The first change of a
+ * frame books the drawing that ends it.
+ */
+function pendingMapChange(container) {
+    if (!container.mapChange) {
+        container.mapChange = { all: false, markers: new Set(), dx: 0, dy: 0 };
+        requestAnimationFrame(() => drawMap(container));
+    }
+    return container.mapChange;
+}
+
+
+/**
+ * The area of the canvas a marker covers.
+ */
+function markerArea(marker) {
+    const { x, y, width, height } = marker.getBounds();
+    const toCanvas = marker.getConcatenatedMatrix();
+    const box = cornersBox(x, y, width, height, (cornerX, cornerY) => toCanvas.transformPoint(cornerX, cornerY));
+    const left = Math.floor(box.left) - MAP_MARKER_MARGIN;
+    const top = Math.floor(box.top) - MAP_MARKER_MARGIN;
+    return new createjs.Rectangle(
+        left, top,
+        Math.ceil(box.right) + MAP_MARKER_MARGIN - left,
+        Math.ceil(box.bottom) + MAP_MARKER_MARGIN - top
+    );
+}
+
+
+/**
+ * Draws what changed since the last frame.
+ */
+function drawMap(container) {
+    const change = container.mapChange;
+    container.mapChange = null;
+    const stage = container.mapViewer.scene;
+    const canvas = stage.canvas;
+    const drawn = container.mapDrawn; // marker -> the area it was last drawn in
+    const { dx, dy } = change;
+    if (change.all || dx || dy) layGridTiles(container);
+
+    if (change.all || Math.abs(dx) >= canvas.width || Math.abs(dy) >= canvas.height) {
+        stage.update();
+        drawn.clear();
+        for (const marker of container.overlayLayer.children) {
+            if (marker.getBounds()) drawn.set(marker, markerArea(marker));
+        }
+        return;
+    }
+
+    const areas = [];
+    if (dx || dy) {
+        // What is drawn moves with the view, which leaves a strip to paint
+        // along each side it moved away from
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = 'copy';
+        ctx.drawImage(canvas, dx, dy);
+        ctx.globalCompositeOperation = 'source-over';
+        for (const area of drawn.values()) {
+            area.x += dx;
+            area.y += dy;
+        }
+        if (dx) {
+            areas.push(new createjs.Rectangle(dx > 0 ? 0 : canvas.width + dx, 0, Math.abs(dx), canvas.height));
+        }
+        if (dy) {
+            areas.push(new createjs.Rectangle(0, dy > 0 ? 0 : canvas.height + dy, canvas.width, Math.abs(dy)));
+        }
+    }
+    for (const marker of change.markers) {
+        // The area the marker leaves and, unless it was taken off the map,
+        // the one it takes
+        if (drawn.has(marker)) areas.push(drawn.get(marker));
+        drawn.delete(marker);
+        if (marker.parent) {
+            drawn.set(marker, markerArea(marker));
+            areas.push(drawn.get(marker));
+        }
+    }
+    for (const area of areas) {
+        stage.drawRect = area;
+        stage.update();
+    }
+    stage.drawRect = null;
+}
+
+
+/**
+ * Takes the grid the stream announced. What places it comes in the
+ * announcement `g` and is used at once, so that the markers the stream sends
+ * next can be placed. Its cells are fetched from the address `g` gives.
+ * The stream announces its grid again on every reconnect: nothing is done for
+ * the version already taken.
+ */
+function loadGrid(container, g) {
+    const grid = container.mapGrid;
+    if (grid.version === g.version) return;
+    grid.version = g.version;
+
+    const placed = container.mapInfo; // of the grid on show, if any
+    // The nested shape of a ROS OccupancyGrid, which the transforms expect
+    container.mapInfo = {
+        resolution: g.resolution,
+        width: g.width,
+        height: g.height,
+        origin: {
+            position: { x: g.origin_x, y: g.origin_y, z: 0 },
+            orientation: {
+                x: 0, y: 0,
+                z: Math.sin(g.origin_yaw / 2),
+                w: Math.cos(g.origin_yaw / 2),
+            },
+        },
+    };
+    container.mapHeader = { frame_id: g.frame_id };
+    if (!placed || placed.width !== g.width || placed.height !== g.height) {
+        // Not the size of the grid on show. Its cells go, and the view is
+        // fitted to the new one. Otherwise the view stays where the user put it
+        grid.levels = null;
+        grid.tiles.clear();
+        resizeMap(container);
+    }
+
+    fetch(g.cells)
+        .then((response) => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.arrayBuffer();
+        })
+        .then((buffer) => {
+            // Another grid was announced while this one was on its way
+            if (grid.version !== g.version) return;
+            if (buffer.byteLength !== g.width * g.height) {
+                throw new Error(`${buffer.byteLength} cells for a ${g.width} x ${g.height} grid`);
+            }
+            grid.levels = decodeGridLevels(new Uint8Array(buffer), g.width, g.height);
+            grid.tiles.clear();
+            redrawMap(container);
+        })
+        .catch((e) => {
+            console.error(`[map:${container.id}] Could not load the grid:`, e);
+            // Asked for again the next time the stream announces it
+            if (grid.version === g.version) grid.version = null;
+        });
 }
 
 
@@ -456,11 +784,12 @@ function initSingleMap(container, attempt = 0) {
  * Creates (or reconnects) the WebSocket for a map and wires up message handling.
  * On close, automatically retries with exponential backoff.
  */
-function connectMapWebSocket(container, wsUrl, mockRos, topicName, attempt) {
+function connectMapWebSocket(container, attempt) {
+    const topicName = container.id;
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${protocol}//${window.location.host}/api/world/${topicName}`;
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
-    container.mapWs = ws;
-    container.topicName = topicName;
 
     ws.onopen = () => {
         console.log(`[map:${topicName}] WebSocket connected`);
@@ -478,68 +807,24 @@ function connectMapWebSocket(container, wsUrl, mockRos, topicName, attempt) {
             }
             // --- Handle Grid ---
             if (msgData.op === 'publish') {
-                const g = msgData.msg;
-                // Reconstruct the nested ROS OccupancyGrid shape that ROS2D and
-                // the overlay transforms expect, from the API's flat fields.
-                const info = {
-                    resolution: g.resolution,
-                    width: g.width,
-                    height: g.height,
-                    origin: {
-                        position: { x: g.origin_x, y: g.origin_y, z: 0 },
-                        orientation: {
-                            x: 0, y: 0,
-                            z: Math.sin(g.origin_yaw / 2),
-                            w: Math.cos(g.origin_yaw / 2),
-                        },
-                    },
-                };
-                const header = { frame_id: g.frame_id };
-                container.mapInfo = info;
-                container.mapHeader = header;
-                // Persist in registry so it survives DOM swaps
-                const conn = mapConnections.get(topicName);
-                if (conn) {
-                    conn.mapInfo = info;
-                    conn.mapHeader = header;
-                }
-                // Decode base64 int8 occupancy data
-                const binaryString = atob(g.data);
-                const len = binaryString.length;
-                const bytes = new Int8Array(len);
-                for (let i = 0; i < len; i++) {
-                    bytes[i] = binaryString.charCodeAt(i);
-                }
-                mockRos.emit(topicName, { info: info, header: header, data: bytes });
+                loadGrid(container, msgData.msg);
+                return;
+            }
+            // A point or path that names a frame other than the map's is not shown
+            if (container.mapHeader && (msgData.frame_id != "") && (container.mapHeader.frame_id != msgData.frame_id)) {
+                return;
             }
             // --- Handle Points ---
-            else if (msgData.op === 'overlay') {
-                if (container.mapHeader && (msgData.frame_id != "") && (container.mapHeader.frame_id != msgData.frame_id)) {
-                    // If the map frame_id exists and the point frame_id exists and they are not the same
-                    // -> Skip point display
-                    return;
-                }
-                else {
-                    updateMapOverlay(container, msgData.id, {
-                        x: msgData.x,
-                        y: msgData.y,
-                        rotation: msgData.theta
-                    }, 'red', 'arrow');
-
-                    container.mapViewer.scene.update();
-                }
+            if (msgData.op === 'overlay') {
+                updateMapOverlay(container, msgData.id, {
+                    x: msgData.x,
+                    y: msgData.y,
+                    rotation: msgData.theta
+                }, 'red', 'arrow');
             }
             // --- Handle Path ---
             else if (msgData.op === 'path') {
-                if (container.mapHeader && (msgData.frame_id != "") && (container.mapHeader.frame_id != msgData.frame_id)) {
-                    // If the map frame_id exists and the point frame_id exists and they are not the same
-                    // -> Skip point display
-                    return;
-                }
-                else {
-                    updateMapPath(container, msgData.id, msgData.points);
-                    container.mapViewer.scene.update();
-                }
+                updateMapPath(container, msgData.id, msgData.points);
             }
         } catch (e) { console.error(e); }
     };
@@ -559,7 +844,7 @@ function connectMapWebSocket(container, wsUrl, mockRos, topicName, attempt) {
             const timer = setTimeout(() => {
                 const el = document.getElementById(topicName);
                 if (el && el.getAttribute("name") === "map-canvas" && el.mapViewer) {
-                    const newWs = connectMapWebSocket(container, wsUrl, mockRos, topicName, attempt + 1);
+                    const newWs = connectMapWebSocket(container, attempt + 1);
                     const conn = mapConnections.get(topicName);
                     if (conn) conn.ws = newWs;
                 } else {
@@ -645,7 +930,7 @@ function getPathStyleForId(mapId, objectId) {
  */
 function updateMapOverlay(container, id, pose, _ignoredColor, type = 'arrow') {
     // Safety Checks
-    if (!container.mapGridClient || !container.mapGridClient.currentGrid || !container.overlayLayer) return;
+    if (!container.overlayLayer) return;
 
     // Transform Coordinates
     const pixelCoords = transformRosToGridPixels(container, pose.x, pose.y);
@@ -783,6 +1068,9 @@ function updateMapOverlay(container, id, pose, _ignoredColor, type = 'arrow') {
     marker.y = pixelCoords.y;
 
     marker.visible = true;
+    // Whichever way it points, the marker stays within its size of its centre
+    marker.setBounds(-sizePx, -sizePx, 2 * sizePx, 2 * sizePx);
+    redrawMap(container, marker);
 }
 
 
@@ -792,7 +1080,7 @@ function updateMapOverlay(container, id, pose, _ignoredColor, type = 'arrow') {
  */
 function updateMapPath(container, id, points) {
     // Safety Checks
-    if (!container.mapGridClient || !container.mapGridClient.currentGrid || !container.overlayLayer) return;
+    if (!container.overlayLayer) return;
     if (!points || points.length < 4) return; // Need at least 2 points (4 coords) to draw a line
 
     // --- FETCH STYLES ---
@@ -848,6 +1136,7 @@ function updateMapPath(container, id, points) {
     if (!p0) return; // Map info likely missing
 
     pathShape.graphics.moveTo(p0.x, p0.y);
+    let left = p0.x, right = p0.x, top = p0.y, bottom = p0.y;
 
     for (let i = 2; i < points.length; i += 2) {
         const rosX = points[i];
@@ -858,12 +1147,21 @@ function updateMapPath(container, id, points) {
 
         if (px) {
             pathShape.graphics.lineTo(px.x, px.y);
+            left = Math.min(left, px.x);
+            right = Math.max(right, px.x);
+            top = Math.min(top, px.y);
+            bottom = Math.max(bottom, px.y);
         }
     }
 
     pathShape.graphics.endStroke();
 
     pathShape.visible = true;
+    pathShape.setBounds(
+        left - strokeWidthPx, top - strokeWidthPx,
+        right - left + 2 * strokeWidthPx, bottom - top + 2 * strokeWidthPx
+    );
+    redrawMap(container, pathShape);
 }
 
 
@@ -872,11 +1170,6 @@ function updateMapPath(container, id, points) {
  * Uses EaselJS built-in matrix math to convert Screen -> Grid Pixels -> ROS
  */
 function transformScreenToRos(container, screenX, screenY) {
-    const gridClient = container.mapGridClient;
-    const grid = gridClient.currentGrid;
-
-    if (!grid) return null;
-
     // Convert Screen (Logical) to Canvas (Physical) coordinates
     // We must match the physical resolution used in resizeViewer
     const dpr = window.devicePixelRatio || 1;
@@ -886,7 +1179,7 @@ function transformScreenToRos(container, screenX, screenY) {
     // Use EaselJS to transform from Canvas space -> Local Grid Image space
     // This automatically handles the Viewer Zoom, Scene Pan, Grid Rotation,
     // Grid Centering offsets (x/y), and Registration Points (regX/regY).
-    const localPt = grid.globalToLocal(physX, physY);
+    const localPt = container.mapGrid.layer.globalToLocal(physX, physY);
 
     // localPt.x and localPt.y are now the pixel coordinates on the original map image
     const imageX = localPt.x;
@@ -943,33 +1236,18 @@ function transformRosToGridPixels(container, rosX, rosY) {
  */
 function applyZoom(viewer, factor, center) {
     const scene = viewer.scene;
+    // Without a point to zoom towards, the centre of the view
+    if (!center) center = { x: viewer.width / 2, y: viewer.height / 2 };
 
     const newScale = scene.scaleX * factor;
+    const localX = (center.x - scene.x) / scene.scaleX;
+    const localY = (center.y - scene.y) / scene.scaleY;
 
-    if (center) {
-        // Zoom towards mouse point
-        const localX = (center.x - scene.x) / scene.scaleX;
-        const localY = (center.y - scene.y) / scene.scaleY;
+    scene.scaleX = newScale;
+    scene.scaleY = newScale;
 
-        scene.scaleX = newScale;
-        scene.scaleY = newScale;
-
-        scene.x = center.x - localX * newScale;
-        scene.y = center.y - localY * newScale;
-    } else {
-        // Zoom towards center of screen
-        const centerX = viewer.width / 2;
-        const centerY = viewer.height / 2;
-
-        const localX = (centerX - scene.x) / scene.scaleX;
-        const localY = (centerY - scene.y) / scene.scaleY;
-
-        scene.scaleX = newScale;
-        scene.scaleY = newScale;
-
-        scene.x = centerX - localX * newScale;
-        scene.y = centerY - localY * newScale;
-    }
+    scene.x = center.x - localX * newScale;
+    scene.y = center.y - localY * newScale;
 }
 
 /**
@@ -1098,10 +1376,15 @@ function drawPoseDragArrow(container, arrow, start, end) {
         .lineTo(to.x - head * Math.cos(angle + Math.PI / 6), to.y - head * Math.sin(angle + Math.PI / 6))
         .closePath()
         .endFill();
-    container.mapViewer.scene.update();
+    const reach = head + 2 * width;
+    arrow.setBounds(
+        Math.min(from.x, to.x) - reach, Math.min(from.y, to.y) - reach,
+        Math.abs(to.x - from.x) + 2 * reach, Math.abs(to.y - from.y) + 2 * reach
+    );
+    redrawMap(container, arrow);
 }
 
-function setupInteractions(viewer, container) {
+function setupInteractions(viewer, container, signal) {
     const canvas = viewer.scene.canvas;
     if (!canvas) return;
 
@@ -1118,7 +1401,7 @@ function setupInteractions(viewer, container) {
     const endPoseDrag = () => {
         if (poseDrag.arrow) {
             container.overlayLayer.removeChild(poseDrag.arrow);
-            viewer.scene.update();
+            redrawMap(container, poseDrag.arrow);
         }
         const state = poseDrag.state;
         poseDrag = null;
@@ -1128,7 +1411,7 @@ function setupInteractions(viewer, container) {
     // Escape drops a pose being placed, without publishing it
     window.addEventListener('keydown', (event) => {
         if (poseDrag && event.key === 'Escape') endPoseDrag();
-    });
+    }, { signal: signal });
 
     // --- MOUSE DOWN (No Changes needed here) ---
     canvas.addEventListener('mousedown', (event) => {
@@ -1167,8 +1450,9 @@ function setupInteractions(viewer, container) {
         // --- PAN LOGIC ---
         if (event.button === 0 || event.button === 1) {
             isDragging = true;
-            lastX = event.clientX;
-            lastY = event.clientY;
+            const dpr = window.devicePixelRatio || 1;
+            lastX = Math.round(event.clientX * dpr);
+            lastY = Math.round(event.clientY * dpr);
             canvas.style.cursor = 'grabbing';
             event.preventDefault();
         }
@@ -1183,13 +1467,12 @@ function setupInteractions(viewer, container) {
         }
         if (!isDragging) return;
         const dpr = window.devicePixelRatio || 1;
-        const dx = (event.clientX - lastX) * dpr;
-        const dy = (event.clientY - lastY) * dpr;
-        viewer.scene.x += dx;
-        viewer.scene.y += dy;
-        lastX = event.clientX;
-        lastY = event.clientY;
-    });
+        const x = Math.round(event.clientX * dpr);
+        const y = Math.round(event.clientY * dpr);
+        panMap(container, x - lastX, y - lastY);
+        lastX = x;
+        lastY = y;
+    }, { signal: signal });
 
     // --- MOUSE UP (UPDATED) ---
     window.addEventListener('mouseup', (event) => {
@@ -1219,7 +1502,7 @@ function setupInteractions(viewer, container) {
                 canvas.style.cursor = 'default';
             }
         }
-    });
+    }, { signal: signal });
 
     // --- ZOOM (No Changes needed here) ---
     canvas.addEventListener('wheel', (event) => {
@@ -1233,12 +1516,13 @@ function setupInteractions(viewer, container) {
         const mouseX = (event.clientX - rect.left) * dpr;
         const mouseY = (event.clientY - rect.top) * dpr;
         applyZoom(viewer, zoomFactor, { x: mouseX, y: mouseY });
+        redrawMap(container);
     }, { passive: false });
 }
 
 
 /**
- * Helper to manually resize the ROS2D Viewer canvas
+ * Helper to manually resize the map canvas
  */
 function resizeViewer(viewer, logicalWidth, logicalHeight) {
     const canvas = viewer.scene.canvas;
@@ -1266,32 +1550,35 @@ function resizeMap(container) {
     if (!container || !container.mapViewer) return;
 
     const viewer = container.mapViewer;
-    const gridClient = container.mapGridClient;
     const mapGroup = container.mapGroup;
     const mapInfo = container.mapInfo; // USE SAVED METADATA
     const MAP_ROTATION = -90;
 
     setTimeout(() => {
+        // The card goes fullscreen, not the map in it
+        const fullscreenCard = container.closest('.fullscreen-overlay');
+        if (fullscreenCard) {
+            // The map takes the height the window has left under its top
+            // edge, less the padding of what wraps it in the card
+            let below = 0;
+            for (let el = container.parentElement; ; el = el.parentElement) {
+                const style = getComputedStyle(el);
+                below += parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth);
+                if (el === fullscreenCard) break;
+            }
+            const top = container.getBoundingClientRect().top
+                - fullscreenCard.getBoundingClientRect().top + fullscreenCard.scrollTop;
+            container.style.height = `${Math.max(fullscreenCard.clientHeight - top - below, 1)}px`;
+        }
+
         const logicalWidth = container.clientWidth;
         const logicalHeight = container.clientHeight;
         if (logicalWidth === 0 || logicalHeight === 0) return;
 
         resizeViewer(viewer, logicalWidth, logicalHeight);
 
-        // We need BOTH the grid client and the map metadata to align correctly
-        if (gridClient && gridClient.currentGrid && mapInfo) {
-            const grid = gridClient.currentGrid;
-
-            // FORCE GRID TO 0,0
-            // This ensures the Map Image top-left is exactly at mapLayer's 0,0
-            grid.x = 0;
-            grid.y = 0;
-            grid.rotation = 0;
-            grid.scaleX = 1;
-            grid.scaleY = 1;
-
-            // Use METADATA dimensions for centering, not Image dimensions
-            // (Image dimensions can sometimes be unreliable depending on load state)
+        // We need the map metadata to align correctly
+        if (mapInfo) {
             const mapWidth = mapInfo.width;
             const mapHeight = mapInfo.height;
 
@@ -1303,15 +1590,20 @@ function resizeMap(container) {
             mapGroup.y = mapHeight / 2;
 
             // Zoom Logic (Using group bounds)
-            const bounds = mapGroup.getTransformedBounds();
-            if (!bounds) return;
+            // The group is turned a quarter about its centre, so the box
+            // around it has the map's sides swapped
+            const bounds = {
+                x: (mapWidth - mapHeight) / 2,
+                y: (mapHeight - mapWidth) / 2,
+                width: mapHeight,
+                height: mapWidth,
+            };
 
-            const isFullscreen = container.classList.contains('fullscreen-overlay');
             const canvasPhysWidth = viewer.width;
             const canvasPhysHeight = viewer.height;
 
             let zoom;
-            if (isFullscreen) {
+            if (fullscreenCard) {
                 zoom = Math.min(canvasPhysWidth / bounds.width, canvasPhysHeight / bounds.height);
             } else {
                 // Calculate height to fit aspect ratio
@@ -1330,5 +1622,8 @@ function resizeMap(container) {
             viewer.scene.x = (viewer.width - (bounds.width * zoom)) / 2 - (bounds.x * zoom);
             viewer.scene.y = (viewer.height - (bounds.height * zoom)) / 2 - (bounds.y * zoom);
         }
+
+        // Resizing the canvas cleared it
+        redrawMap(container);
     }, 50);
 }
