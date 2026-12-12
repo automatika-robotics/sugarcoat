@@ -954,14 +954,26 @@ class Launcher:
         """
         if not self._plugins:
             return
-        # Feedback the recipe publishes on ROS is used too, by whatever reads it
+        # Get feedbacks the recipe publishes on ROS
         feedbacks = self._feedback_keys_on_ros()
         commands: Dict[str, Set[str]] = {pid: set() for pid in self._plugins}
 
-        for component in self._components:
+        # (topics read, topics published) per node
+        nodes_topics = [
+            (getattr(c, "in_topics", None), getattr(c, "out_topics", None))
+            for c in self._components
+        ]
+        if self._enable_ui:
+            # The UI node reads the UI's outputs and publishes its inputs
+            nodes_topics.append((
+                [t for t in self._ui_output_topics or [] if isinstance(t, Topic)],
+                [t for t in self._ui_input_topics or [] if isinstance(t, Topic)],
+            ))
+
+        for in_topics, out_topics in nodes_topics:
             for topics, resolver, target in (
-                (getattr(component, "in_topics", None), "resolve_feedback", feedbacks),
-                (getattr(component, "out_topics", None), "resolve_command", commands),
+                (in_topics, "resolve_feedback", feedbacks),
+                (out_topics, "resolve_command", commands),
             ):
                 for topic in topics or []:
                     plugin = self._plugin_for_topic(topic)

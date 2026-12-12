@@ -157,6 +157,21 @@ def test_demand_unions_across_components():
     assert plugin.requested_feedbacks == frozenset({"scan_front", "scan_back"})
 
 
+def test_demand_counts_what_only_the_ui_shows_and_sends():
+    """The UI node reads the UI's outputs and publishes its inputs, so a
+    feedback only the UI shows and a command only the UI sends are used too."""
+    plugin = _DriverPlugin()
+    launcher = _launcher_with(plugin, [])
+    launcher.enable_ui(
+        inputs=[Topic(name="processes_cmd_vel", msg_type="Twist", use_plugin=True)],
+        outputs=[Topic(name="scan_front", msg_type="LaserScan", use_plugin=True)],
+    )
+    launcher._resolve_plugin_demand()
+
+    assert plugin.requested_feedbacks == frozenset({"scan_front"})
+    assert plugin.requested_commands == frozenset({"processes_cmd_vel"})
+
+
 def test_topics_not_bound_to_a_plugin_are_ignored():
     plugin = _DriverPlugin()
     comp = _FakeComponent(
