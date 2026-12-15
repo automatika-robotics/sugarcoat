@@ -474,9 +474,15 @@ declares *how* the environment gets mapped, through the `MAPPING` class
 attribute:
 
 - `VendorMapping` when the robot ships its own SLAM: the vendor tool's commands
-  as argv lists (`{name}` is substituted with the map name, `{path}` with an
-  archive path), the map store, and optional `apply`, `after_apply`, `export`,
-  `import_` and `remove` commands.
+  as argv lists (`{name}` is substituted with the map name, `{path}` with the
+  map's directory, or with the archive in `import_`), the map store, and
+  optional `apply`, `after_apply`, `export`, `import_` and `remove` commands. If
+  the tool has an indoor and an outdoor
+  mode, `environments` holds the arguments each one adds to `start`, and the
+  operator is asked which applies. `{dest}` in `export` is substituted with the
+  directory the archive should go to; for a tool that always writes to the same
+  place, set `export_dir` to that place instead. A command that needs root
+  starts with `sudo`.
 - `NativeMapping` when EMOS builds the map itself from the plugin's own
   feedbacks. Inputs are named by **feedback key**, not topic, so the plugin
   stays the single source of truth for the topic behind them.
@@ -487,9 +493,11 @@ from ros_sugar.robot import NativeMapping, VendorMapping
 class VendorMappedRobot(RobotPlugin):
     MAPPING = VendorMapping(
         start=["drmap", "mapping", "-b", "-n", "{name}"],
+        environments={"indoor": ["-i"], "outdoor": ["-o"]},
         stop=["drmap", "stop_mapping"],
         apply=["drmap", "apply", "{name}"],
         after_apply=["systemctl", "restart", "localization.service"],
+        export=["drmap", "pack", "-d", "{dest}", "{path}"],
         store="/var/opt/robot/data/maps",
     )
 
