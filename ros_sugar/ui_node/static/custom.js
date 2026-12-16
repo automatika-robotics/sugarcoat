@@ -325,11 +325,15 @@ function makeResizable(className = "draggable") {
         }
     });
 
-    // Initial Layout Calculation
-    setTimeout(() => updateMasonryLayout(className), 100);
-
     let startX, startY, startWidth, startHeight;
     let currentItem = null;
+
+    // Lay out at init, and whenever the content of a card changes its size.
+    const sizes = new ResizeObserver(() => {
+        if (currentItem || document.querySelector('.fullscreen-overlay')) return;
+        updateMasonryLayout(className);
+    });
+    items.forEach(item => sizes.observe(item));
 
     function initResize(e, item) {
         e.stopPropagation();
