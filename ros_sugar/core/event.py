@@ -557,6 +557,20 @@ class Event:
                             f"Action '{action.action_name}' failed for event "
                             f"'{self}': {message}"
                         )
+                        # Actions fallback stands in for it and is run next
+                        fallback = getattr(action, "fallback", None)
+                        if fallback and getattr(action, "on_fail", None) == "fallback":
+                            if fallback.is_monitored:
+                                # Started below, without parking this worker
+                                monitored.append(fallback)
+                            else:
+                                recovered, why = fallback(topics=global_topic_cache)
+                                if not recovered:
+                                    logger.error(
+                                        f"Fallback '{fallback.action_name}' of "
+                                        f"action '{action.action_name}' failed "
+                                        f"for event '{self}': {why}"
+                                    )
 
             # Handle the blocking delay inside the thread (so main loop isn't blocked)
             if self._keep_event_delay > 0:
@@ -580,11 +594,11 @@ class Event:
             self.__outstanding = len(monitored)
         for action in monitored:
             action.start(
-                partial(self.__on_monitored_settled, action),
+                partial(self.__on_monitored_settled, action, global_topic_cache),
                 topics=global_topic_cache,
             )
 
-    def __on_monitored_settled(self, action, result, _outcome) -> None:
+    def __on_monitored_settled(self, action, topics, result, _outcome) -> None:
         """Report what a dispatched action ended up doing, and free the event.
 
         The event is under processing until the last of them reports, so a
@@ -595,6 +609,18 @@ class Event:
             logger.error(
                 f"Action '{action.action_name}' failed for event '{self}': {message}"
             )
+            # Execute fallback instead if provided
+            fallback = getattr(action, "fallback", None)
+            if (
+                fallback
+                and getattr(action, "on_fail", None) == "fallback"
+                and action in self._registered_on_trigger_actions
+            ):
+                fallback.start(
+                    partial(self.__on_monitored_settled, fallback, topics),
+                    topics=topics,
+                )
+                return
         with self._outstanding_lock:
             self.__outstanding -= 1
             done = self.__outstanding <= 0

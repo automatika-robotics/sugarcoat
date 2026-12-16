@@ -1,13 +1,14 @@
 """JSON / WebSocket API for the UI node"""
 
 import asyncio
-from typing import Any, Dict, List, Optional
+import importlib
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     from starlette.applications import Starlette
     from starlette.concurrency import run_in_threadpool
     from starlette.middleware import Middleware
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse, Response
     from starlette.routing import Mount, Route, WebSocketRoute
     from starlette.websockets import WebSocketDisconnect
 except ModuleNotFoundError as e:
@@ -22,6 +23,7 @@ from .api_utils import (
     OVERLAY_TYPES,
     PATH_TYPE,
     ApiKeyGuard,
+    GridCells,
     NoFraming,
     SameOriginGuard,
     content_to_jsonable,
@@ -111,7 +113,8 @@ def build_interfaces(ros_node: UINode) -> Dict[str, Any]:
     ]
 
     # A "world" composes an occupancy grid with the overlay/path outputs drawn
-    # on it, streamed together over one socket.
+    # on it. One socket announces the grid and streams the markers, and the
+    # grid's cells are fetched apart.
     overlay_outputs = [
         {"name": t.name, "msg_type": t.msg_type.__name__}
         for t in (ros_node.in_topics or [])
@@ -123,6 +126,7 @@ def build_interfaces(ros_node: UINode) -> Dict[str, Any]:
             "grid": topic.name,
             "overlays": overlay_outputs,
             "stream": f"WS {API_BASE}/world/{topic.name}",
+            "cells": f"GET {API_BASE}/world/{topic.name}/cells",
         }
         for topic in (ros_node.in_topics or [])
         if topic.msg_type.__name__ == GRID_TYPE
@@ -541,8 +545,79 @@ def _routine_routes(ros_node: UINode) -> List:
     ]
 
 
+def _grid_announcement(name: str, grid: Dict, version: str) -> Dict:
+    """What a world stream says of a grid. What places it, its version and
+    where its cells are fetched."""
+    msg = {key: value for key, value in grid.items() if key != "data"}
+    msg["version"] = version
+    msg["cells"] = f"{API_BASE}/world/{name}/cells?version={version}"
+    return {"op": "publish", "msg": msg}
+
+
+def _grid_cells_route(grid_names, grids: GridCells) -> Route:
+    """Route serving the cells of the occupancy grids."""
+
+    async def grid_cells(request):
+        """The cells of an occupancy grid, gzip-encoded. One int8 a cell (-1
+        unknown, 0 free, 100 occupied), row by row from the cell at the grid's
+        origin. The headers give the size and resolution of what is served.
+
+        ``?version`` asks for the grid a ``publish`` message of the stream
+        announced. It is answered 404 once another grid replaced that one, and
+        may otherwise be cached for good. ``?max_cells`` asks for a coarser
+        resolution grid of certain number of cells.
+        """
+        name = name_param(request)
+        if name not in grid_names:
+            return JSONResponse(
+                {"error": f"'{name}' is not a declared OccupancyGrid output"},
+                status_code=404,
+            )
+        try:
+            max_cells = int(request.query_params.get("max_cells", 0))
+        except ValueError:
+            max_cells = -1
+        if max_cells < 0:
+            return JSONResponse(
+                {"error": "max_cells must be a whole number of cells"}, status_code=400
+            )
+        # fetch grid off the event loop
+        found = await asyncio.to_thread(grids.latest, name, max_cells)
+        if found is None:
+            return JSONResponse(
+                {"error": f"No data received yet for '{name}'"}, status_code=404
+            )
+        grid, version, step, (width, height, body) = found
+        asked = request.query_params.get("version")
+        # if version is different send 404
+        if asked is not None and asked != version:
+            return JSONResponse(
+                {"error": f"Grid '{asked}' was replaced", "version": version},
+                status_code=404,
+            )
+        # else send zipped grid
+        return Response(
+            body,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Encoding": "gzip",
+                # A version names its cells for good
+                "Cache-Control": "private, max-age=31536000, immutable"
+                if asked
+                else "no-store",
+                "X-Grid-Version": version,
+                "X-Grid-Width": str(width),
+                "X-Grid-Height": str(height),
+                "X-Grid-Resolution": repr(grid["resolution"] * step),
+            },
+        )
+
+    return Route(f"{API_BASE}/world/{{name:path}}/cells", grid_cells, methods=["GET"])
+
+
 def _world_routes(ros_node: UINode) -> List:
-    """Route streaming the composable map scene(s): grid + overlay/path markers."""
+    """Routes of the composable map scene(s). A stream announcing the grid and
+    carrying the overlay/path markers, and the grid's cells."""
     grid_names = {
         t.name for t in (ros_node.in_topics or []) if t.msg_type.__name__ == GRID_TYPE
     }
@@ -553,9 +628,14 @@ def _world_routes(ros_node: UINode) -> List:
         if t.msg_type.__name__ in OVERLAY_TYPES or t.msg_type.__name__ == PATH_TYPE
     ]
 
+    # UI callback for the grid
+    grids = GridCells(ros_node.get_latest_output)
+
     async def stream_world(websocket):
         """Stream a composable map scene over one socket. The occupancy grid
-        plus the overlay/path outputs drawn on it (emitted on change).
+        is announced (on connect and on change) with what places it and the
+        address of its cells, which are fetched apart. The overlay/path outputs
+        drawn on it are emitted on change.
         The ``?rate`` query param caps the grid rate. Markers are checked at
         the max rate so they stay responsive.
         """
@@ -581,25 +661,30 @@ def _world_routes(ros_node: UINode) -> List:
         last_grid_emit = loop.time() - grid_period  # emit the grid on connect
         last_marker: Dict[str, Any] = {}
 
+        def sample():
+            """The grid and the markers' contents, taken in one trip off the
+            event loop to minimize stream cost"""
+            return grids.latest(name), [
+                (marker_name, marker_type, ros_node.get_latest_output(marker_name))
+                for marker_name, marker_type in marker_topics
+            ]
+
         try:
             while True:
                 now = loop.time()
-                # Grid
-                # Off the event loop
-                grid = await asyncio.to_thread(ros_node.get_latest_output, name)
+                # Get grid and markers in one pass off the event loop
+                found, markers = await asyncio.to_thread(sample)
+                # Announce a new grid if found
                 if (
-                    grid is not None
-                    and grid is not last_grid
+                    found is not None
+                    and found[0] is not last_grid
                     and (now - last_grid_emit) >= grid_period
                 ):
-                    await websocket.send_json({"op": "publish", "msg": grid})
-                    last_grid = grid
+                    await websocket.send_json(_grid_announcement(name, *found[:2]))
+                    last_grid = found[0]
                     last_grid_emit = now
-                # Overlays/paths. Emit each one only when its value changes.
-                for marker_name, marker_type in marker_topics:
-                    content = await asyncio.to_thread(
-                        ros_node.get_latest_output, marker_name
-                    )
+                # Overlays/paths. Emit each marker only when its value changes.
+                for marker_name, marker_type, content in markers:
                     if content is None or content is last_marker.get(marker_name):
                         continue
                     last_marker[marker_name] = content
@@ -615,7 +700,10 @@ def _world_routes(ros_node: UINode) -> List:
         except (WebSocketDisconnect, RuntimeError):
             return
 
-    return [WebSocketRoute(f"{API_BASE}/world/{{name:path}}", stream_world)]
+    return [
+        _grid_cells_route(grid_names, grids),
+        WebSocketRoute(f"{API_BASE}/world/{{name:path}}", stream_world),
+    ]
 
 
 def build_api_app(
@@ -623,6 +711,7 @@ def build_api_app(
     browser_app: Optional[Any] = None,
     keys: Optional[ApiKeys] = None,
     session_key: Optional[str] = None,
+    additional_routes: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> Starlette:
     """Build the application exposing the JSON / WS API.
 
@@ -634,6 +723,9 @@ def build_api_app(
     :param keys: API keys the API requires. None serves it without keys
     :param session_key: Secret of the cookie giving the browser front end the
         API without a key. Used only with ``keys`` and a ``browser_app``
+    :param additional_routes: Routes of derived packages, each as the package's
+        name and the path of the function that builds its routes from the UI
+        node. They are served under ``/api/<package name>/``
     :return: The Starlette API application.
     """
 
@@ -655,6 +747,16 @@ def build_api_app(
         *_routine_routes(ros_node),
         *_world_routes(ros_node),
     ]
+    # The routes of derived packages, each package under its own prefix
+    for name, builder_path in additional_routes or []:
+        module_name, _, builder_name = builder_path.rpartition(".")
+        try:
+            builder = getattr(importlib.import_module(module_name), builder_name)
+            routes.append(Mount(f"{API_BASE}/{name}", routes=builder(ros_node)))
+        except Exception as e:
+            ros_node.get_logger().error(
+                f"The routes of '{name}' are not served: {builder_path} failed: {e}"
+            )
     # Mount the browser app last so the specific /api/* routes take precedence
     if browser_app is not None:
         routes.append(Mount("/", app=browser_app))

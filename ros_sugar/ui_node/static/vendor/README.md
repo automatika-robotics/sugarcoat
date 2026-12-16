@@ -16,9 +16,6 @@ The browser front end serves these copies instead of loading them from CDNs. For
 | `tailwindcss-play-3.4.17.js` | Tailwind CSS Play CDN 3.4.17 | `https://cdn.tailwindcss.com/3.4.17` | MIT | `176e894661aa9cdc9a5cba6c720044cbbf7b8bd80d1c9a142a7c24b1b6c50d15` |
 | `daisyui-4.12.24-full.css` | daisyUI 4.12.24 | npm `daisyui@4.12.24`, `dist/full.css` | MIT | `fa8d769536a6db5e75c2f9f5312b6626a169b1ce7b2a039f3659be31da7e28af` |
 | `easeljs-1.0.0.min.js` | EaselJS 1.0.0 | `https://code.createjs.com/1.0.0/easeljs.min.js` | MIT | `9b895d5dd6bad4309956ebc2100019787940b0391e30432dac7ebc75fd6cc4c1` |
-| `eventemitter2-6.4.9.js` | EventEmitter2 6.4.9 | npm `eventemitter2@6.4.9`, `lib/eventemitter2.js` | MIT | `b0e0c6cdb134ea3269012be8270ccf93fed47e357138cd328641ee2b489d5a54` |
-| `roslib-1.4.1.min.js` | roslibjs 1.4.1 | npm `roslib@1.4.1`, `build/roslib.min.js` | BSD-2-Clause | `3c510df2bc04be9d5b07efafb01eb5f473d8a5092d93292351a715ca60daf9d6` |
-| `ros2d-0.10.0.min.js` | ros2djs 0.10.0 | npm `ros2d@0.10.0`, `build/ros2d.min.js` | BSD-2-Clause | `5ab87e51e703df45007685b62290fc5f27144f7e022d71e749b584fdf4d1db87` |
 
 
 License texts are in `licenses/`.

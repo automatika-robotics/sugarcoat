@@ -3,12 +3,15 @@
 import array
 import asyncio
 import base64
+import gzip
 import hashlib
 import hmac
+import threading
 from fnmatch import fnmatchcase
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
+import numpy as np
 from rosidl_runtime_py.convert import message_to_ordereddict
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import cookie_parser
@@ -96,6 +99,76 @@ def marker_from_content(
         "y": data[1],
         "theta": data[3],
     }
+
+
+def _halved(cells: np.ndarray) -> np.ndarray:
+    """An occupancy grid at half its resolution. Each cell takes the highest
+    value out of four. Occupied wins over free and free over unknown"""
+    height, width = cells.shape
+    halved = cells[0::2, 0::2].copy()
+    np.maximum(halved[:, : width // 2], cells[0::2, 1::2], out=halved[:, : width // 2])
+    np.maximum(halved[: height // 2], cells[1::2, 0::2], out=halved[: height // 2])
+    np.maximum(
+        halved[: height // 2, : width // 2],
+        cells[1::2, 1::2],
+        out=halved[: height // 2, : width // 2],
+    )
+    return halved
+
+
+class GridCells:
+    """The cells of the occupancy grids as they are served. Gzipped, once per
+    grid message whatever the number of clients."""
+
+    def __init__(self, latest_output: Callable[[str], Optional[Dict]]):
+        """
+        :param latest_output: Gives the latest content of an output topic
+        """
+        self._latest_output = latest_output
+        # name -> (grid content, version, {cells to a served cell: (width, height, body)})
+        self._packed: Dict[str, Tuple[Any, str, Dict[int, Tuple[int, int, bytes]]]] = {}
+        self._packing = threading.Lock()
+
+    def latest(self, name: str, max_cells: int = 0):
+        """The latest grid of a topic with its cells gzipped at the grid's own
+        resolution, or halved until no more than ``max_cells`` are left.
+
+        To be called off the event loop, as packing a large grid takes a while.
+
+        :return: The grid content, its version, the grid cells to a served
+            cell, and the served (width, height, body). None with no grid yet
+        """
+        grid = self._latest_output(name)
+        if grid is None:
+            return None
+        # lock so multiple clients get the same packing
+        with self._packing:
+            held = self._packed.get(name)
+            # Check if a map was published again unchanged so its not packed again
+            if held is not None and held[0] is not grid and held[0] == grid:
+                held = self._packed[name] = (grid, held[1], held[2])
+            # Pack new grid
+            if held is None or held[0] is not grid:
+                body = gzip.compress(grid["data"], compresslevel=1, mtime=0)
+                # Names the cells and where they lie, so a client holding the
+                # version has nothing to fetch
+                placed = repr([value for key, value in grid.items() if key != "data"])
+                version = hashlib.blake2b(
+                    body + placed.encode(), digest_size=8
+                ).hexdigest()
+                held = (grid, version, {1: (grid["width"], grid["height"], body)})
+                self._packed[name] = held
+            step, width, height = 1, grid["width"], grid["height"]
+            while max_cells and width * height > max_cells and width * height > 1:
+                step, width, height = step * 2, -(-width // 2), -(-height // 2)
+            if step not in held[2]:
+                cells = np.frombuffer(grid["data"], dtype=np.int8)
+                cells = cells.reshape(grid["height"], grid["width"])
+                while cells.shape != (height, width):
+                    cells = _halved(cells)
+                body = gzip.compress(cells.tobytes(), compresslevel=1, mtime=0)
+                held[2][step] = (width, height, body)
+            return grid, held[1], step, held[2][step]
 
 
 def name_param(conn) -> str:

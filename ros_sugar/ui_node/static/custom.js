@@ -11,27 +11,26 @@ function persistForm(form) {
     }
 }
 
-// Toggle Theme Button
-function toggleTheme() {
-    // Default to dark theme
-    document.documentElement.classList.toggle('light');
+// custom.css styles the light look under html.light and the theme library its
+// dark one under html.dark, so the page carries exactly one of the two classes
+function setTheme(light) {
     const html = document.documentElement;
-    if (html.classList.contains('dark')) {
-        html.classList.remove('dark');
-        localStorage.setItem('theme', 'light');
-    } else {
-        html.classList.add('dark');
-        localStorage.setItem('theme', 'dark');
-    }
+    html.classList.toggle('light', light);
+    html.classList.toggle('dark', !light);
 }
 
-// Initial theme check
+// Toggle Theme Button
+function toggleTheme() {
+    const light = !document.documentElement.classList.contains('light');
+    setTheme(light);
+    localStorage.setItem('theme', light ? 'light' : 'dark');
+}
+
+// Initial theme check. The look the user chose, or one the system prefers
 (function () {
     const saved = localStorage.getItem('theme');
-    if (saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
-        document.documentElement.classList.add('dark');
-    }
-})()
+    setTheme(saved ? saved === 'light' : !window.matchMedia('(prefers-color-scheme: dark)').matches);
+})();
 
 
 // Toggle Fullscreen Mode
@@ -75,14 +74,16 @@ function openAtButton(btnId, dialogId) {
 
 document.addEventListener("DOMContentLoaded", () => {
     // 1. Logging Auto-scroll
-    const log_parent = document.getElementById("logging-card-parent");
-    if (log_parent) {
-        const observer = new MutationObserver(() => {
-            const log = document.getElementById("outputs-log");
-            if (log) log.scrollTop = log.scrollHeight;
-        });
-        observer.observe(log_parent, { childList: true, subtree: true });
-    }
+    const scrollLog = () => {
+        const log = document.getElementById("outputs-log");
+        if (log) log.scrollTop = log.scrollHeight;
+    };
+    const logObserver = new MutationObserver(scrollLog);
+    const followLog = () => {
+        const log_parent = document.getElementById("logging-card-parent");
+        if (log_parent) logObserver.observe(log_parent, { childList: true, subtree: true });
+        scrollLog();
+    };
 
     // 1b. Generic auto-scroll for any element with class 'auto-scroll-bottom'
     const autoScrollObserver = new MutationObserver(() => {
@@ -104,9 +105,16 @@ document.addEventListener("DOMContentLoaded", () => {
         };
     }
 
-    // 3. Initialize Draggable and Resizable cards
-    makeDraggable("draggable");
-    makeResizable("draggable");
+    // 3. Initialize the log and the Draggable and Resizable cards, and the new ones when the page is swapped
+    const initCards = () => {
+        restoreArrangement();
+        followLog();
+        makeDraggable("draggable");
+        makeResizable("draggable");
+    };
+    initCards();
+    document.addEventListener("htmx:beforeSwap", saveArrangement);
+    document.addEventListener("htmx:afterSwap", initCards);
 });
 
 // Fix null header values in HTMX WebSocket messages that crash FastHTML
@@ -146,6 +154,9 @@ function makeDraggable(className = "draggable") {
     const placeholderClass = "drag-placeholder";
 
     draggables.forEach(item => {
+        if (item._draggable) return;
+        item._draggable = true;
+
         const handle = item.querySelector('.drag-handle');
         const target = handle || item;
 
@@ -311,6 +322,15 @@ function makeDraggable(className = "draggable") {
 function makeResizable(className = "draggable") {
     const items = document.querySelectorAll(`.${className}`);
 
+    let startX, startY, startWidth, startHeight;
+    let currentItem = null;
+
+    // Lay out at init, and whenever the content of a card changes its size.
+    const sizes = new ResizeObserver(() => {
+        if (currentItem || document.querySelector('.fullscreen-overlay')) return;
+        updateMasonryLayout(className);
+    });
+
     items.forEach(item => {
         if (!item.querySelector('.resize-handle')) {
             const resize_handler = document.createElement('div');
@@ -323,14 +343,9 @@ function makeResizable(className = "draggable") {
 
             resize_handler.addEventListener('mousedown', (e) => initResize(e, item));
             resize_handler.addEventListener('touchstart', (e) => initResize(e, item), { passive: false });
+            sizes.observe(item);
         }
     });
-
-    // Initial Layout Calculation
-    setTimeout(() => updateMasonryLayout(className), 100);
-
-    let startX, startY, startWidth, startHeight;
-    let currentItem = null;
 
     function initResize(e, item) {
         e.stopPropagation();
@@ -403,6 +418,44 @@ function makeResizable(className = "draggable") {
         document.removeEventListener('touchmove', doResize);
         document.removeEventListener('touchend', stopResize);
     }
+}
+
+// --- Arrangement of the cards ---
+// A swap of the page makes new cards. They are arranged as the ones before them.
+// A reload starts again from the default
+let arrangement = null;
+
+// The buttons that hide a section and the arrows that fold one, their name is their state
+const sectionToggles = () => Array.from(document.querySelectorAll('.filter-btn, #modal-container .drag-handle button'));
+
+function saveArrangement() {
+    const grid = document.getElementById("modal-container");
+    if (!grid) return; // Settings or system page, keep the last one
+
+    arrangement = {
+        cards: Array.from(grid.children).filter(wrapper => wrapper.id).map(wrapper => {
+            const { width, maxWidth, height, maxHeight } = wrapper.querySelector('.draggable').style;
+            return { id: wrapper.id, span: wrapper.className, size: { width, maxWidth, height, maxHeight } };
+        }),
+        toggles: sectionToggles().map(button => button.name),
+    };
+}
+
+function restoreArrangement() {
+    const grid = document.getElementById("modal-container");
+    if (!grid || !arrangement) return;
+
+    const { cards, toggles } = arrangement;
+    arrangement = null;
+    cards.forEach(({ id, span, size }, i) => {
+        const wrapper = document.getElementById(id);
+        wrapper.className = span;
+        Object.assign(wrapper.querySelector('.draggable').style, size);
+        if (grid.children[i] !== wrapper) grid.insertBefore(wrapper, grid.children[i]);
+    });
+    sectionToggles().forEach((button, i) => {
+        if (button.name !== toggles[i]) button.click();
+    });
 }
 
 // --- HELPER: Masonry Layout Logic ---

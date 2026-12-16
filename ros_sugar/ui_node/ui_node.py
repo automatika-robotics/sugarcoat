@@ -106,6 +106,9 @@ class UINode(BaseComponent):
         self._ros_service_clients: Dict[str, ServiceClientHandler] = {}
         self._ros_action_clients: Dict[str, ActionClientHandler] = {}
 
+        # The components of the recipe and their topics, set on launch
+        self.system_info: Optional[Dict] = None
+
         # Memoized UI content per output topic: name -> (source msg, ui content).
         # Computed lazily from the topic's callback only when a client
         # consumes it.

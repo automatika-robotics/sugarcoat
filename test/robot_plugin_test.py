@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -518,12 +519,43 @@ def test_vendor_mapping_reaches_describe():
     assert mapping["grid"] == "occ_grid.yaml"
     assert mapping["cloud"] == "full_cloud.pcd"
     assert mapping["active_link"] == "active"
-    assert mapping["requires_root"] is True
+    # None of its commands starts with sudo.
+    assert mapping["requires_root"] is False
     assert mapping["host"] == "local"
     assert mapping["export"] is None
+    assert mapping["environments"] == {}
     # The keyword-dodging attribute name does not leak to the CLI.
     assert mapping["import"] == ["drmap", "unpack", "{path}"]
     assert "import_" not in mapping
+
+
+def test_vendor_mapping_declares_its_environment_arguments():
+    """A vendor tool with an indoor and an outdoor setting declares the
+    arguments for each, and they cross into the CLI as plain JSON."""
+    decl = VendorMapping(
+        start=["drmap", "mapping", "-n", "{name}"],
+        stop=["drmap", "stop_mapping"],
+        store="/var/opt/robot/data/maps",
+        environments={"indoor": ["-i"], "outdoor": ["-o"]},
+    )
+    spec = json.loads(json.dumps(decl.spec()))
+    assert spec["environments"] == {"indoor": ["-i"], "outdoor": ["-o"]}
+    # start itself is left as declared; the caller appends.
+    assert spec["start"] == ["drmap", "mapping", "-n", "{name}"]
+
+
+def test_vendor_mapping_derives_requires_root_from_its_commands():
+    """A command that starts with sudo marks the declaration as needing root.
+    A plugin states it only for a tool that escalates by itself."""
+    plain = {
+        "start": ["tool", "start", "{name}"],
+        "stop": ["tool", "stop"],
+        "store": "/maps",
+    }
+    assert VendorMapping(**plain).spec()["requires_root"] is False
+    escalating = VendorMapping(**plain, apply=["sudo", "tool", "apply", "{path}"])
+    assert escalating.spec()["requires_root"] is True
+    assert VendorMapping(**plain, requires_root=True).spec()["requires_root"] is True
 
 
 def test_native_mapping_reaches_describe():
@@ -2671,35 +2703,86 @@ class _StaticTransforms:
         self.transforms = transforms
 
 
-def test_the_launcher_places_the_base_frame_on_its_footprint(rclpy_context):
-    """The geometry is centred on the base frame, so the footprint is half the
-    robot's height below it: what Kompass's collision checking assumes, made
-    visible on TF for everything else."""
+def _box_robot(plugin_cls, size):
     import numpy as np
 
     from ros_sugar.config import RobotConfig, RobotGeometryType, RobotType
     from ros_sugar.config.robot import AngularCtrlLimits, LinearCtrlLimits
 
-    robot = MockPlugin(state_port=_free_port(), cmd_port=_free_port(), id="lite3")
+    robot = plugin_cls(state_port=_free_port(), cmd_port=_free_port(), id="lite3")
     robot.base_frame = "body"
     robot.robot_config = RobotConfig(
         model_type=RobotType.DIFFERENTIAL_DRIVE,
         geometry_type=RobotGeometryType.BOX,
-        geometry_params=np.array([0.61, 0.37, 0.4]),
+        geometry_params=np.array(size),
         ctrl_vx_limits=LinearCtrlLimits(max_vel=1.0, max_acc=2.5, max_decel=7.5),
         ctrl_omega_limits=AngularCtrlLimits(max_omega=1.5, max_acc=2.5, max_decel=4.0, max_ang=1.57),
     )
-    assert robot.base_height == 0.2
+    return robot
 
+
+def _published_footprint(robot):
     launcher = _launcher_with([])
     launcher.add_plugin(robot)
     launcher.monitor_node = _StaticTransforms()
     launcher._publish_mounts()
-
     (footprint,) = launcher.monitor_node.transforms
-    assert (footprint.header.frame_id, footprint.child_frame_id) == ("base_footprint", "body")
-    assert footprint.transform.translation.z == 0.2
+    return footprint
+
+
+def test_the_launcher_hangs_the_footprint_below_the_base_frame(rclpy_context):
+    """By default the geometry is taken as centred on the base frame, so the
+    footprint is half the robot's height below it: what Kompass's collision
+    checking assumes."""
+    robot = _box_robot(MockPlugin, [0.61, 0.37, 0.4])
+    assert robot.base_height == 0.2
+
+    footprint = _published_footprint(robot)
+    assert (footprint.header.frame_id, footprint.child_frame_id) == ("body", "base_footprint")
+    assert footprint.transform.translation.z == -0.2
     assert footprint.transform.rotation.w == 1.0
+
+
+def test_the_footprint_leaves_the_base_frame_its_odometry_parent(rclpy_context):
+    """The plugin's odometry stays the base frame's only parent, and the
+    footprint resolves from odom. As the base frame's parent, the footprint
+    was cut off the tree."""
+    import tf2_ros
+    from builtin_interfaces.msg import Time
+    from geometry_msgs.msg import TransformStamped
+    from rclpy.duration import Duration
+    from rclpy.time import Time as RosTime
+
+    buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10))
+    buffer.set_transform_static(
+        _published_footprint(_box_robot(MockPlugin, [0.61, 0.37, 0.4])), "launcher"
+    )
+    odom = TransformStamped()
+    odom.header.frame_id, odom.child_frame_id = "odom", "body"
+    odom.header.stamp = Time(sec=1)
+    odom.transform.translation.x, odom.transform.translation.z = 2.0, 0.2
+    odom.transform.rotation.w = 1.0
+    buffer.set_transform(odom, "plugin")
+
+    at = RosTime(seconds=1)
+    body = buffer.lookup_transform("odom", "body", at).transform.translation
+    footprint = buffer.lookup_transform("odom", "base_footprint", at).transform.translation
+    assert (body.x, body.z) == pytest.approx((2.0, 0.2))
+    assert (footprint.x, footprint.z) == pytest.approx((2.0, 0.0))
+
+
+def test_a_plugin_gives_the_real_base_height(rclpy_context):
+    """A base frame that is not the centre of the geometry, e.g. a size measured
+    from the floor to the robot's top: the plugin's own height is published."""
+
+    class FloorToTop(MockPlugin):
+        @property
+        def base_height(self):
+            return 0.58
+
+    robot = _box_robot(FloorToTop, [0.82, 0.43, 0.57])
+    assert robot.robot_config.height / 2 == 0.285
+    assert _published_footprint(robot).transform.translation.z == -0.58
 
 
 def test_a_robot_without_a_geometry_gets_no_footprint(rclpy_context):
@@ -3267,3 +3350,81 @@ def test_native_mapping_answers_the_same_question(tmp_path):
     store = _make_map_store(tmp_path, "room-20260101-100000", ["occ_grid.yaml"])
     decl = NativeMapping(cloud="lidar", store=store)
     assert decl.active_grid_path().endswith("occ_grid.yaml")
+
+
+# --- CPU placement ---------------------------------------------------------
+
+
+def _allowed_cpus_of_child() -> str:
+    out = subprocess.run(["cat", "/proc/self/status"], capture_output=True, text=True)
+    return next(line.split()[1] for line in out.stdout.splitlines()
+                if line.startswith("Cpus_allowed_list"))
+
+
+class _PlacedPlugin(MockPlugin):
+    """Records the CPUs of what it starts from ``on_attached``."""
+
+    def on_attached(self, node, bus) -> None:
+        self.seen = {"attach": os.sched_getaffinity(0)}
+
+        def worker():
+            self.seen["thread"] = os.sched_getaffinity(0)
+            self.seen["process"] = _allowed_cpus_of_child()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+
+
+def test_cpus_must_be_core_numbers():
+    plugin = MockPlugin()
+    assert plugin.cpus is None
+    plugin.cpus = [5, 4, 4]
+    assert plugin.cpus == [4, 5]
+    plugin.cpus = None
+    assert plugin.cpus is None
+    for bad in ([], ["4"], [-1], [True], "4-5"):
+        with pytest.raises(ValueError):
+            plugin.cpus = bad
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="needs two CPUs")
+def test_what_the_host_starts_runs_on_the_plugin_cpus():
+    caller = os.sched_getaffinity(0)
+    cpu = min(caller)
+    plugin = _PlacedPlugin()
+    plugin.cpus = [cpu]
+    host = RobotPluginHost(plugin, node=None, bus=InProcessFeedbackBus())
+    host.open()
+    try:
+        assert plugin.seen["attach"] == {cpu}
+        assert plugin.seen["thread"] == {cpu}
+        assert plugin.seen["process"] == str(cpu)
+        # The launcher's own thread, and what it starts later, stay put
+        assert os.sched_getaffinity(0) == caller
+    finally:
+        host.close()
+
+
+def test_a_plugin_without_cpus_runs_where_the_launcher_does():
+    caller = os.sched_getaffinity(0)
+    plugin = _PlacedPlugin()
+    host = RobotPluginHost(plugin, node=None, bus=InProcessFeedbackBus())
+    host.open()
+    try:
+        assert plugin.seen["thread"] == caller
+    finally:
+        host.close()
+
+
+def test_cpus_the_machine_lacks_leave_the_plugin_running():
+    caller = os.sched_getaffinity(0)
+    plugin = _PlacedPlugin()
+    plugin.cpus = [100000]
+    host = RobotPluginHost(plugin, node=None, bus=InProcessFeedbackBus())
+    host.open()
+    try:
+        assert plugin.seen["thread"] == caller
+        assert os.sched_getaffinity(0) == caller
+    finally:
+        host.close()

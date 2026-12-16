@@ -413,17 +413,19 @@ These are called by the `Launcher.inputs()` and `Launcher.outputs()` methods to 
 
 ## Placing the Process
 
-Under multiprocess launch every component has a process of its own, and `launch_prefix` prepends a command to it: CPU pinning, a scheduling class, or a profiler.
+Under multiprocess launch every component has a process of its own. `cpus` sets the cores it runs on. `launch_prefix` prepends a command to it, such as a scheduling class or a profiler.
 
 ```python
 vision = VisionComponent(component_name="vision")
-vision.launch_prefix = "taskset -c 4-7"        # keep it on the performance cores
+vision.cpus = [4, 5]                           # keep it on the performance cores
 logger_comp.launch_prefix = "nice -n 10"
 
 launcher.add_pkg(components=[vision, logger_comp], package_name="my_pkg", multiprocessing=True)
 ```
 
-The prefix has no effect on a component running in a launcher thread; the Launcher warns if one is set there.
+Neither has an effect on a component running in a launcher thread; the Launcher warns if one is set there. `cpus` needs `taskset`, from util-linux.
+
+A plugin is placed with its own `cpus`; see [Creating a Plugin](custom_robot_plugin.md#placing-a-plugin-on-cpu-cores).
 
 ## Complete Skeleton
 

@@ -114,3 +114,126 @@ def test_launch_prefix_in_thread_mode_warns(launcher, caplog, monkeypatch):
 
     assert "launch_prefix" in caplog.text
     assert "no effect" in caplog.text
+
+
+def _prefix_text(action):
+    from launch.substitutions import TextSubstitution
+
+    return "".join(
+        sub.text for sub in action.process_description.prefix or []
+        if isinstance(sub, TextSubstitution)
+    )
+
+
+def test_cpus_place_the_component_process(launcher, monkeypatch):
+    """A component's cores reach its process as a taskset prefix, ahead of any
+    launch_prefix of its own so that one runs on the cores too."""
+    from ros_sugar.core.component import BaseComponent
+
+    monkeypatch.setattr("ros_sugar.utils.which", lambda cmd, **kw: "/usr/bin/" + cmd)
+    component = BaseComponent(component_name="placed_component")
+    component.cpus = [5, 4]
+    action = launcher._build_component_launch_action(
+        component, "automatika_ros_sugar", "executable"
+    )
+    assert _prefix_text(action) == "taskset -c 4,5"
+
+    component.launch_prefix = "nice -n 10"
+    action = launcher._build_component_launch_action(
+        component, "automatika_ros_sugar", "executable"
+    )
+    assert _prefix_text(action) == "taskset -c 4,5 nice -n 10"
+
+
+def test_cpus_do_not_cut_the_component_threads(monkeypatch):
+    """rclpy sizes an executor from the cores its process may run on. A
+    component placed on one core would get one thread, and a call it makes to
+    its own service or action would then wait on itself."""
+    import os
+
+    from ros_sugar.launch import executable
+
+    created = {}
+
+    class Executor:
+        def __init__(self, num_threads=None):
+            created["num_threads"] = num_threads
+
+        def add_node(self, node):
+            pass
+
+        def remove_node(self, node):
+            pass
+
+        def spin(self):
+            pass
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {5}, raising=False)
+    monkeypatch.setattr(executable, "MultiThreadedExecutor", Executor)
+    monkeypatch.setattr(executable, "try_shutdown", lambda: None)
+    executable.run_component(object())
+    assert created["num_threads"] == os.cpu_count()
+
+
+def test_cpus_do_not_cut_the_launcher_threads(monkeypatch):
+    """The launcher's own executors run the Monitor and the components kept in
+    threads. A recipe started on one core would leave each of them one thread."""
+    import os
+    import time
+
+    import launch
+
+    from ros_sugar.core.component import BaseComponent
+    from ros_sugar.launch import launch_actions
+
+    created = {}
+
+    class Executor:
+        def __init__(self, num_threads=None, context=None):
+            created["num_threads"] = num_threads
+
+        def add_node(self, node):
+            pass
+
+        def remove_node(self, node):
+            pass
+
+        def spin_once(self, timeout_sec=None):
+            time.sleep(0.01)
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {5}, raising=False)
+    monkeypatch.setattr(launch_actions, "MultiThreadedExecutor", Executor)
+    component = BaseComponent(component_name="threaded_component")
+    action = launch_actions.ComponentLaunchAction(
+        node=component, name=component.node_name
+    )
+    action.execute(launch.LaunchContext())
+    action.shutdown()
+    assert created["num_threads"] == os.cpu_count()
+
+
+def test_cpus_must_be_core_numbers():
+    from ros_sugar.core.component import BaseComponent
+
+    component = BaseComponent(component_name="badly_placed_component")
+    assert component.cpus is None
+    for bad in ([], ["4"], [-1], "4-5"):
+        with pytest.raises(ValueError):
+            component.cpus = bad
+
+
+def test_cpus_in_thread_mode_warn(launcher, caplog, monkeypatch):
+    import logging
+
+    from ros_sugar.core.component import BaseComponent
+    from ros_sugar.launch import logger as launch_logger
+
+    component = BaseComponent(component_name="threaded_placed_component")
+    component.cpus = [4]
+
+    monkeypatch.setattr(launch_logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger=launch_logger.name):
+        launcher._setup_component_in_thread(component)
+
+    assert "cpus" in caplog.text
+    assert "no effect" in caplog.text

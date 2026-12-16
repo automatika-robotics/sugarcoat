@@ -795,6 +795,12 @@ class TestActionRegistryEntryPoints(unittest.TestCase):
         """Asking for one deliberately is fine; only its automatic use is special"""
         assert self.registry.get("driver/recover").kind == COMPONENT_METHOD
 
+    def test_a_fallback_method_is_marked_as_one(self):
+        """So that a caller offering the actions to a planner can leave it out"""
+        assert self.registry.get("driver/recover").fallback
+        assert not self.registry.get("driver/honk").fallback
+        assert not self.registry.get("planner/lookup_transform").fallback
+
     def test_a_tool_schema_description_is_read_as_prose(self):
         """Handing a caller the raw JSON would make the listing unreadable"""
         assert self.registry.get("driver/honk").description == "Sound the horn"

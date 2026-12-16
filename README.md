@@ -194,10 +194,10 @@ Launch-based tests pick a `ROS_DOMAIN_ID` of their own, so they never share the 
 
 ## Part of the EMOS Ecosystem
 
-Sugarcoat is one of three core open-source components in [EMOS](https://github.com/automatika-robotics/emos), the unified orchestration layer for Physical AI. The other two are written on it, and so is anything you build on them:
+Sugarcoat is one of three core open-source components in [EMOS](https://github.com/automatika-robotics/emos), the open-source runtime for Physical AI. The other two are written on it, and so is anything you build on them:
 
 - **[EmbodiedAgents](https://github.com/automatika-robotics/embodied-agents)**: intelligence and manipulation. Graphs of ML models with planning, memory, and classical and learned manipulation.
-- **[Kompass](https://github.com/automatika-robotics/kompass)**: navigation. GPU-accelerated planning and control.
+- **[Kompass](https://github.com/automatika-robotics/kompass)**: navigation. Cross-vendor GPU-accelerated planning and control.
 - **[Sugarcoat](https://github.com/automatika-robotics/sugarcoat)**: system primitives. Lifecycle-managed components and event-driven system design for ROS 2.
 
 Write a recipe once. Deploy it on any robot. No code changes.

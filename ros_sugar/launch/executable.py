@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 from typing import Optional, List, Type, Tuple
 
 import rclpy
@@ -243,7 +244,8 @@ def run_component(component: object):
     :param component: Component to run
     :type component: object
     """
-    executor = MultiThreadedExecutor()
+    # NOTE: rclpy sizes the pool from the cores the process may run on
+    executor = MultiThreadedExecutor(num_threads=os.cpu_count())
 
     executor.add_node(component)
 

@@ -1,6 +1,6 @@
 """Syntactic sugar for event-driven ROS2 nodes"""
 
-from .launch.launcher import Launcher, UI_EXTENSIONS
+from .launch.launcher import Launcher, UI_EXTENSIONS, UI_ROUTES, UI_STATIC
 from .launch.executable import executable_main
 from .launch import logger
 from .robot import (
@@ -24,6 +24,8 @@ __all__ = [
     "executable_main",
     "logger",
     "UI_EXTENSIONS",
+    "UI_ROUTES",
+    "UI_STATIC",
     # robot plugin framework
     "RobotPlugin",
     "PluginMetadata",
