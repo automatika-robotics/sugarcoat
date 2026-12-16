@@ -2320,8 +2320,18 @@ class BaseComponent(lifecycle.Node):
         callback returns, not only until it reaches a terminal state, so a new
         goal never runs alongside the cleanup of the previous one
         """
+        # NOTE: rclpy 7.1.8 and 9 send an empty result as soon as a goal ends, before
+        # the callback returns the real one. Ignore empty result so client gets
+        # the real one.
+        set_result = getattr(goal_handle, "_set_result", None)
+        if set_result:
+            goal_handle._set_result = lambda response: (
+                None if response is None else set_result(response)
+            )
         try:
-            return self.main_action_callback(goal_handle)
+            result = self.main_action_callback(goal_handle)
+            # With no result at all, dont leave the client waiting
+            return self.action_type.Result() if result is None else result
         finally:
             with self._main_goal_lock:
                 self._main_goal_handle = None
