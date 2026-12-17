@@ -22,6 +22,7 @@ from typing import (
 )
 from collections import defaultdict
 from shutil import which
+from tempfile import mkdtemp
 
 import launch
 import rclpy
@@ -49,6 +50,7 @@ from rclpy import logging
 from rclpy.lifecycle.managed_entity import ManagedEntity
 
 from . import logger
+from .recording import SENSORS, STATE, carries_raw_bytes, recorder_process
 from .signals import sigterm_shuts_down
 from .system_info import (
     serialize_component,
@@ -219,6 +221,9 @@ class Launcher:
         # Routines shown in the UI, to host on the Monitor whether or not an
         # event triggers them
         self._ui_routines: List[Routine] = []
+        # Buffers for recording
+        self._recorded_components: List[BaseComponent] = []
+        self._recorded_topics: List[Topic] = []
         self._plugins: Dict[str, Plugin] = {}
         self._plugin_hosts: List[RobotPluginHost] = []
         # Plugin feedback the recipe asked to have on ROS, as (feedback, topic)
@@ -616,6 +621,31 @@ class Launcher:
             names.append(name)
         return names
 
+    def enable_recording(
+        self,
+        components: Optional[List[BaseComponent]] = None,
+        topics: Optional[List[Topic]] = None,
+    ) -> None:
+        """Record topics of the recipe while it runs. Transforms are always added.
+
+        The recording runs in its own processes, so it does not slow the
+        components down. Files are in the MCAP format, and are written to memory.
+
+            launcher.enable_recording(components=[vision], topics=[odom])
+
+        :param components: Components to record the inputs and outputs of
+        :type components: Optional[List[BaseComponent]]
+        :param topics: Topics to record in addition
+        :type topics: Optional[List[Topic]]
+        :raises ValueError: If neither components nor topics are given
+        """
+        if not components and not topics:
+            raise ValueError(
+                "enable_recording needs the components or the topics to record"
+            )
+        self._recorded_components = list(components or [])
+        self._recorded_topics = list(topics or [])
+
     @property
     def robot(self) -> Dict[str, Any]:
         """
@@ -801,6 +831,12 @@ class Launcher:
             host_publishes[plugin.id].append((feedback.key, topic))
         return host_publishes
 
+    def _resolved_topic_name(self, topic: str) -> str:
+        """Full name of a topic: a relative name lands in the Launcher namespace"""
+        if topic.startswith("/"):
+            return topic
+        return "/" + "/".join(filter(None, (self._namespace.strip("/"), topic)))
+
     def _check_feedback_topic_clashes(
         self, host_publishes: Dict[str, List[Tuple[str, str]]]
     ) -> None:
@@ -810,16 +846,12 @@ class Launcher:
         :raises ValueError: If two different feedbacks, or a feedback and a
             component output, would be published on the same topic
         """
-        # Compared fully resolved: a relative name lands in the Launcher namespace
-        def resolved(topic: str) -> str:
-            if topic.startswith("/"):
-                return topic
-            return "/" + "/".join(filter(None, (self._namespace.strip("/"), topic)))
-
         owners: Dict[str, Tuple[str, str]] = {}
         for plugin_id, pairs in host_publishes.items():
             for key, topic in pairs:
-                owner = owners.setdefault(resolved(topic), (plugin_id, key))
+                owner = owners.setdefault(
+                    self._resolved_topic_name(topic), (plugin_id, key)
+                )
                 if owner != (plugin_id, key):
                     raise ValueError(
                         f"Feedback '{key}' of plugin '{plugin_id}' and feedback "
@@ -828,7 +860,7 @@ class Launcher:
                     )
         for component in self._components:
             for out_topic in getattr(component, "out_topics", None) or []:
-                name = resolved(out_topic.name)
+                name = self._resolved_topic_name(out_topic.name)
                 if out_topic.use_plugin or name not in owners:
                     continue
                 plugin_id, key = owners[name]
@@ -2145,6 +2177,40 @@ class Launcher:
 
         self._launch_group.append(ui_node)
 
+    def _setup_recorders(self) -> None:
+        """Adds the recorders of `enable_recording` to the launch group."""
+        # get topics in the order given without any duplicates
+        topics = {topic.name: topic for topic in self._recorded_topics}
+        for component in self._recorded_components:
+            for topic in [
+                *(getattr(component, "in_topics", None) or []),
+                *(getattr(component, "out_topics", None) or []),
+            ]:
+                # skip fixed inputs
+                if topic.name in topics or hasattr(topic, "fixed"):
+                    continue
+                # Warn explicitly for audio
+                if topic.msg_type.__name__ == "Audio":
+                    logger.warning(
+                        f"Not recording the sound on '{topic.name}' of component "
+                        f"'{component.node_name}'. Give the topic to "
+                        "enable_recording to record it."
+                    )
+                    continue
+                topics[topic.name] = topic
+
+        recorded = {STATE: ["/tf", "/tf_static"], SENSORS: []}
+        for name, topic in topics.items():
+            if not topic.use_plugin:
+                recorder = SENSORS if carries_raw_bytes(topic.ros_msg_type) else STATE
+                recorded[recorder].append(self._resolved_topic_name(name))
+
+        directory = mkdtemp(prefix="ros_sugar_recording_", dir="/dev/shm")
+        for recorder, names in recorded.items():
+            if names:
+                logger.info(f"Recording {', '.join(names)} to {directory}/{recorder}")
+                self._launch_group.append(recorder_process(recorder, names, directory))
+
     def _setup_external_processors(self, component: BaseComponent) -> None:
         """Serve the component's external processors to its own process"""
         if not component._external_processors:
@@ -2685,6 +2751,9 @@ class Launcher:
             self._add_ui_node_launch_action()
 
         self._publish_mounts()
+
+        if self._recorded_components or self._recorded_topics:
+            self._setup_recorders()
 
         # Add configured components to launcher
         for component in self._components:
