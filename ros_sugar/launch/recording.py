@@ -1,24 +1,51 @@
-"""The ROS recorders of a recipe"""
+"""Recording of a recipe: the ROS recorders, and the episodes kept from them"""
 
 from __future__ import annotations
 
+import fcntl
+import json
 import os
 import re
-from typing import Iterable
+import shutil
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from tempfile import mkdtemp
+from typing import Dict, Iterable, List, Literal, Optional
 
 import yaml
+from attrs import define, field
 from launch.actions import ExecuteProcess
 from rclpy.qos import ReliabilityPolicy
 from rosidl_runtime_py.utilities import get_message
 
+from . import logger
+from ..utils import ActionReturnType
+
 # Length of each file, in seconds
 FILE_DURATION = 10
+
+# Where the files are until an episode needs them
+MEMORY = "/dev/shm"
+# Where episodes are kept
+RECORDINGS = "~/emos/recordings"
+
+# Published every second by the Monitor
+TICK_TOPIC = "/recording_tick"
 
 # Recorder names. Messages carrying raw bytes go to the second one
 STATE, SENSORS = "state", "sensors"
 
 # Messages a recorder can fall behind on a topic before it loses any
 _QUEUE_SIZE = {STATE: 2000, SENSORS: 60}
+
+# Seconds between two looks at the files of the recorders
+_CHECK_PERIOD = 0.5
+
+# An MCAP file starts and ends with these bytes
+_MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 
 def carries_raw_bytes(ros_type: type) -> bool:
@@ -39,7 +66,7 @@ def carries_raw_bytes(ros_type: type) -> bool:
 
 
 def recorder_process(
-    name: str, topics: Iterable[str], directory: str
+    name: str, topics: Iterable[str], directory: str, max_file_size: int
 ) -> ExecuteProcess:
     """A ROS recorder in its own process, writing to ``<directory>/<name>``
 
@@ -49,10 +76,15 @@ def recorder_process(
     :type topics: Iterable[str]
     :param directory: Existing directory of the recording
     :type directory: str
+    :param max_file_size: Bytes after which a file ends before its duration
+    :type max_file_size: int
     """
     topics = list(topics)
-    cmd = ["ros2", "bag", "record", "--storage", "mcap", "--log-level", "warn"]
+    # Ends with the launcher even if that is killed (not with SIGTERM)
+    cmd = ["setpriv", "--pdeathsig", "KILL"]
+    cmd += ["ros2", "bag", "record", "--storage", "mcap", "--log-level", "warn"]
     cmd += ["--max-bag-duration", str(FILE_DURATION)]
+    cmd += ["--max-bag-size", str(max_file_size)]
     cmd += ["--output", os.path.join(directory, name)]
 
     # NOTE: Humble cannot say whatever the publisher offers in an override, so there
@@ -80,3 +112,355 @@ def recorder_process(
     return ExecuteProcess(
         cmd=cmd, name=f"{name}_recorder", output="screen", sigterm_timeout="1"
     )
+
+
+@define
+class _File:
+    """A file a recorder is done with. Times are monotonic, in seconds"""
+
+    path: Path
+    start: float
+    end: float
+    size: int
+
+
+@define
+class _Episode:
+    """A stretch of the recording to keep. Times are monotonic, in seconds"""
+
+    path: Path
+    about: Dict[str, str]
+    start: float
+    end: Optional[float]  # None until the episode is stopped
+    start_date: str
+    end_date: Optional[str]
+    status: Literal["recording", "saved", "cut_short", "incomplete"] = "recording"
+    files: List[str] = field(factory=list)
+    lost_files: List[str] = field(factory=list)
+    _written: Optional[Dict] = None
+
+    def needs(self, file: _File) -> bool:
+        return file.end >= self.start and (self.end is None or file.start <= self.end)
+
+    def write(self) -> None:
+        """Writes the episode file if anything changed, replacing it in one go"""
+        content = {
+            **self.about,
+            "start": self.start_date,
+            "end": self.end_date,
+            "status": self.status,
+            "files": self.files,
+        }
+        if self.lost_files:
+            content["lost_files"] = list(self.lost_files)
+        if content == self._written:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.path.with_suffix(".part")
+        with open(partial, "w") as file:
+            json.dump(content, file, indent=2, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(partial, self.path)
+        self._written = content
+
+
+class Recording:
+    """Keeps what the recorders write for the episodes of a recipe.
+
+    The recorders write short files to memory. A thread moves the ones an episode
+    needs to disk, and deletes the others when they are too old for a new episode.
+    """
+
+    def __init__(self, keep_before: float, max_memory: float) -> None:
+        """
+        :param keep_before: Seconds to keep in memory for an episode that starts
+            in the past
+        :type keep_before: float
+        :param max_memory: Most memory to use, in GB
+        :type max_memory: float
+        """
+        self._keep_before = keep_before
+        self._free_memory_of_killed_recipes()
+        # max_memory can be less than asked for (containers have 64 MB by default)
+        self._max_memory = int(
+            min(max_memory * 1e9, 0.8 * shutil.disk_usage(MEMORY).free)
+        )
+        self.directory = Path(mkdtemp(prefix="ros_sugar_recording_", dir=MEMORY))
+
+        # Held while this process lives
+        self._directory_lock = os.open(self.directory, os.O_RDONLY)
+        fcntl.flock(self._directory_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Named similar to the log of the recipe in EMOS if run as recipe
+        script = Path(sys.argv[0]).resolve()
+        recipe = script.parent.name if script.stem == "recipe" else script.stem
+        self.episodes_directory = Path(RECORDINGS).expanduser() / (
+            f"{recipe}_{datetime.now():%Y%m%d_%H%M%S}"
+        )
+
+        # Nothing from before this time is in memory any more
+        self._available_from = time.monotonic()
+        self._last_check = self._available_from
+        # When the file a recorder is writing was started, at the earliest
+        self._open_since: Dict[str, float] = {}
+        self._in_memory: List[_File] = []
+        self._on_disk: List[_File] = []
+        self._memory_warning_given = False
+        self._disk_warning_given = False
+
+        # Number of episodes so far, and the ones that are not on disk yet
+        self._episodes = 0
+        self._unsaved: List[_Episode] = []
+        # Lock for _episodes and _unsaved
+        self._lock = threading.Lock()
+        # Thread for saving recordings
+        self._closing = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def recorder(self, name: str, topics: Iterable[str]) -> ExecuteProcess:
+        """Adds a recorder"""
+        self._open_since[name] = self._available_from
+        # The memory limit deletes whole files so new file is at most 1/8 of it
+        return recorder_process(
+            name,
+            [TICK_TOPIC, *topics],
+            str(self.directory),
+            self._max_memory // 8,
+        )
+
+    def start_episode(self, task: str = "") -> ActionReturnType:
+        """Starts an episode that lasts until `stop_episode`
+
+        :param task: What is done in the episode
+        :type task: str
+        """
+        with self._lock:
+            if any(episode.end is None for episode in self._unsaved):
+                return False, "A recording episode is already running, stop it first"
+            return self._add_episode({"task": task}, time.monotonic(), None)
+
+    def stop_episode(self) -> ActionReturnType:
+        """Ends the episode begun with `start_episode`"""
+        with self._lock:
+            for episode in self._unsaved:
+                if episode.end is None:
+                    now = time.monotonic()
+                    episode.end_date = self._date(now)
+                    episode.end = now
+                    return True, f"Stopped recording {episode.path.stem}"
+        return False, "No recording episode is running"
+
+    def keep_episode(
+        self, before: float, after: float, reason: str = ""
+    ) -> ActionReturnType:
+        """Keeps the time around this moment as an episode
+
+        :param before: Seconds to keep from before
+        :type before: float
+        :param after: Seconds to keep from after
+        :type after: float
+        :param reason: Why it is kept
+        :type reason: str
+        """
+        now = time.monotonic()
+        start = max(now - before, self._available_from)
+        if start > now - before:
+            logger.warning(
+                f"Only {now - start:.0f} of the {before:g} seconds before the event are "
+                "in memory, see 'keep_before' and 'max_memory' of enable_recording"
+            )
+        with self._lock:
+            return self._add_episode({"reason": reason}, start, now + after)
+
+    def _add_episode(
+        self, about: Dict[str, str], start: float, end: Optional[float]
+    ) -> ActionReturnType:
+        self._episodes += 1
+        episode = _Episode(
+            path=self.episodes_directory / f"episode_{self._episodes}.json",
+            about=about,
+            start=start,
+            end=end,
+            start_date=self._date(start),
+            end_date=None if end is None else self._date(end),
+        )
+        self._unsaved.append(episode)
+        message = f"Recording {episode.path.stem} of {episode.path.parent}"
+        logger.info(message)
+        return True, message
+
+    @staticmethod
+    def _date(moment: float) -> str:
+        """Date and time of a monotonic time"""
+        return (
+            datetime
+            .fromtimestamp(time.time() - time.monotonic() + moment)
+            .astimezone()
+            .isoformat()
+        )
+
+    def close(self) -> None:
+        """Saves what the episodes still need and frees the memory. To be called
+        when the recorders have ended"""
+        self._closing.set()
+        self._thread.join()
+        now = time.monotonic()
+        for episode in self._unsaved:
+            if episode.end is None or episode.end > now:
+                episode.end, episode.end_date = now, self._date(now)
+                episode.status = "cut_short"
+        self._update(recorders_ended=True)
+        if self._unsaved:
+            logger.error(
+                f"Could not save {len(self._unsaved)} recording episodes completely to "
+                f"{self.episodes_directory}"
+            )
+        elif self._episodes:
+            logger.info(
+                f"{self._episodes} recording episodes are in {self.episodes_directory}"
+            )
+        shutil.rmtree(self.directory, ignore_errors=True)
+        os.close(self._directory_lock)
+
+    def _run(self) -> None:
+        """Run in thread"""
+        while not self._closing.wait(_CHECK_PERIOD):
+            self._update()
+
+    def _update(self, recorders_ended: bool = False) -> None:
+        """Called in thread"""
+        self._find_finished_files(recorders_ended)
+        try:
+            self._save_episodes()
+            self._disk_warning_given = False
+        except OSError as e:
+            # Tried again at the next update, for as long as the memory allows
+            if not self._disk_warning_given:
+                logger.error(f"Cannot save the recording to disk: {e}")
+                self._disk_warning_given = True
+        self._free_memory()
+
+    def _find_finished_files(self, recorders_ended: bool) -> None:
+        """Takes over the files the recorders have closed.
+
+        A file's times come from when it was seen open and closed.
+        """
+        now = time.monotonic()
+        known = {file.path for file in self._in_memory}
+        for recorder, open_since in list(self._open_since.items()):
+            finished = []
+            for path in (self.directory / recorder).glob("*.mcap"):
+                if path in known:
+                    continue
+                # NOTE: A recorder is done with a file when it ends with the MCAP bytes.
+                # A new file starts with them and has nothing else yet
+                with open(path, "rb") as file:
+                    size = file.seek(0, os.SEEK_END)
+                    file.seek(max(size - len(_MCAP_MAGIC), 0))
+                    closed = size > len(_MCAP_MAGIC) and file.read() == _MCAP_MAGIC
+                if closed or recorders_ended:
+                    finished.append(path)
+            for path in sorted(finished, key=os.path.getmtime):
+                self._in_memory.append(
+                    _File(path, open_since, time.monotonic(), path.stat().st_size)
+                )
+            if recorders_ended:
+                self._open_since[recorder] = float("inf")
+            elif finished:
+                # They were open at the last check, so the next one is newer
+                self._open_since[recorder] = self._last_check
+        self._last_check = now
+
+    def _save_episodes(self) -> None:
+        """Moves what the episodes need to disk and writes the episode files"""
+        with self._lock:
+            episodes = list(self._unsaved)  # create copy to run loop without lock
+        for episode in episodes:
+            episode.write()
+            while file := next(filter(episode.needs, self._in_memory), None):
+                self._move_to_disk(file)
+                # Copying can take long enough for the memory to fill up
+                self._free_memory()
+            episode.files = [
+                file.path.name for file in self._on_disk if episode.needs(file)
+            ]
+            complete = episode.end is not None and all(
+                open_since > episode.end for open_since in self._open_since.values()
+            )
+            if complete:
+                if episode.lost_files:
+                    episode.status = "incomplete"
+                elif episode.status == "recording":
+                    episode.status = "saved"
+            episode.write()
+            if complete:
+                logger.info(
+                    f"Recording {episode.path.stem} is on disk ({episode.status})"
+                )
+                with self._lock:
+                    self._unsaved.remove(episode)
+
+    def _move_to_disk(self, file: _File) -> None:
+        target = self.episodes_directory / file.path.name
+        partial = target.with_suffix(".part")
+        try:
+            shutil.copyfile(file.path, partial)
+            with open(partial, "rb+") as copy:
+                os.fsync(copy.fileno())
+            os.replace(partial, target)
+        except OSError:
+            partial.unlink(missing_ok=True)
+            raise
+        file.path.unlink()
+        self._in_memory.remove(file)
+        self._on_disk.append(file)
+
+    def _free_memory(self) -> None:
+        """Deletes files that are too old for a new episode, and the oldest ones
+        when the memory limit is reached"""
+        with self._lock:
+            episodes = list(self._unsaved)
+        now = time.monotonic()
+        used = sum(path.stat().st_size for path in self.directory.glob("*/*.mcap"))
+        for file in list(self._in_memory):
+            needed_by = [episode for episode in episodes if episode.needs(file)]
+            too_much = used > self._max_memory
+            if not too_much and (needed_by or file.end > now - self._keep_before):
+                continue
+            file.path.unlink()
+            self._in_memory.remove(file)
+            self._available_from = max(self._available_from, file.end)
+            used -= file.size
+            for episode in needed_by:
+                episode.lost_files.append(file.path.name)
+            if needed_by:
+                logger.error(
+                    f"Lost {file.path.name} of a recording episode: the disk is too "
+                    "slow or full, and the recording reached its memory limit"
+                )
+            elif too_much and not self._memory_warning_given:
+                self._memory_warning_given = True
+                logger.warning(
+                    f"The recording reached its limit of {self._max_memory / 1e9:.2g} GB "
+                    f"of memory. Only about the last {now - file.end:.0f} seconds can "
+                    "be kept when an event comes. Raise 'max_memory' in "
+                    "enable_recording, or record less"
+                )
+
+    @staticmethod
+    def _free_memory_of_killed_recipes() -> None:
+        """Removes what a recipe that was killed has left in memory"""
+        for directory in Path(MEMORY).glob("ros_sugar_recording_*"):
+            try:
+                lock = os.open(directory, os.O_RDONLY)
+            except OSError:  # of another user
+                continue
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(directory, ignore_errors=True)
+            except BlockingIOError:  # of a recipe that is running
+                pass
+            finally:
+                os.close(lock)

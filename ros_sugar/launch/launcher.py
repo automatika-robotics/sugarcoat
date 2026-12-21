@@ -22,7 +22,6 @@ from typing import (
 )
 from collections import defaultdict
 from shutil import which
-from tempfile import mkdtemp
 
 import launch
 import rclpy
@@ -50,7 +49,7 @@ from rclpy import logging
 from rclpy.lifecycle.managed_entity import ManagedEntity
 
 from . import logger
-from .recording import SENSORS, STATE, carries_raw_bytes, recorder_process
+from .recording import SENSORS, STATE, Recording, carries_raw_bytes
 from .signals import sigterm_shuts_down
 from .system_info import (
     serialize_component,
@@ -221,9 +220,12 @@ class Launcher:
         # Routines shown in the UI, to host on the Monitor whether or not an
         # event triggers them
         self._ui_routines: List[Routine] = []
-        # Buffers for recording
+        # for recording
         self._recorded_components: List[BaseComponent] = []
         self._recorded_topics: List[Topic] = []
+        self._recording_limits: Tuple[float, float] = (0.0, 0.0)
+        self._recording: Optional[Recording] = None
+        # plugins
         self._plugins: Dict[str, Plugin] = {}
         self._plugin_hosts: List[RobotPluginHost] = []
         # Plugin feedback the recipe asked to have on ROS, as (feedback, topic)
@@ -625,18 +627,28 @@ class Launcher:
         self,
         components: Optional[List[BaseComponent]] = None,
         topics: Optional[List[Topic]] = None,
+        keep_before: float = 30.0,
+        max_memory: float = 1.0,
     ) -> None:
         """Record topics of the recipe while it runs. Transforms are always added.
 
-        The recording runs in its own processes, so it does not slow the
-        components down. Files are in the MCAP format, and are written to memory.
+        The recording is held in memory for a short time. Only triggered episodes are kept
+        in the MCAP format in ``~/emos/recordings``. The actions `start_recording`,
+        `stop_recording` and `save_recording` make them.
 
-            launcher.enable_recording(components=[vision], topics=[odom])
+        ```python
+        launcher.enable_recording(components=[vision], topics=[odom])
+        launcher.on(person_seen, save_recording(before=10, after=20, reason="person"))
+        ```
 
         :param components: Components to record the inputs and outputs of
         :type components: Optional[List[BaseComponent]]
         :param topics: Topics to record in addition
         :type topics: Optional[List[Topic]]
+        :param keep_before: Seconds an episode can reach back, defaults to 30
+        :type keep_before: float
+        :param max_memory: Most memory to use for this in GB, defaults to 1
+        :type max_memory: float
         :raises ValueError: If neither components nor topics are given
         """
         if not components and not topics:
@@ -645,6 +657,7 @@ class Launcher:
             )
         self._recorded_components = list(components or [])
         self._recorded_topics = list(topics or [])
+        self._recording_limits = (keep_before, max_memory)
 
     @property
     def robot(self) -> Dict[str, Any]:
@@ -2205,11 +2218,11 @@ class Launcher:
                 recorder = SENSORS if carries_raw_bytes(topic.ros_msg_type) else STATE
                 recorded[recorder].append(self._resolved_topic_name(name))
 
-        directory = mkdtemp(prefix="ros_sugar_recording_", dir="/dev/shm")
+        self._recording = Recording(*self._recording_limits)
         for recorder, names in recorded.items():
             if names:
-                logger.info(f"Recording {', '.join(names)} to {directory}/{recorder}")
-                self._launch_group.append(recorder_process(recorder, names, directory))
+                logger.info(f"Recording {', '.join(names)}")
+                self._launch_group.append(self._recording.recorder(recorder, names))
 
     def _setup_external_processors(self, component: BaseComponent) -> None:
         """Serve the component's external processors to its own process"""
@@ -2752,8 +2765,10 @@ class Launcher:
 
         self._publish_mounts()
 
+        # Setup recordings
         if self._recorded_components or self._recorded_topics:
             self._setup_recorders()
+            self.monitor_node.set_recording(self._recording)
 
         # Add configured components to launcher
         for component in self._components:
@@ -2809,6 +2824,10 @@ class Launcher:
 
             return_code = self._start_ros_launch(introspect, launch_debug)
         finally:
+            # Close and wrap up and recordings
+            if self._recording is not None:
+                self._recording.close()
+                self._recording = None
             # Release plugin hosts, bus and shared mem however the launch ends
             # Tear down every plugin HOST, then the bus they shared
             for host in self._plugin_hosts:

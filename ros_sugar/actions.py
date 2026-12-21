@@ -31,6 +31,12 @@ These control a `Routine` by name on the Monitor that hosts it.
 - resume_routine
 - abort_routine
 
+## Recording Actions:
+These keep parts of the recording of a recipe, see `Launcher.enable_recording`.
+- start_recording
+- stop_recording
+- save_recording
+
 ## Usage Example:
 ```python
     from ros_sugar.actions import start, log, trigger_service
@@ -82,6 +88,9 @@ __all__ = [
     "resume_routine",
     "abort_routine",
     "wait",
+    "start_recording",
+    "stop_recording",
+    "save_recording",
 ]
 
 
@@ -661,3 +670,51 @@ def wait(*, duration: float, name: Optional[str] = None) -> Action:
         stack_action.action_name = name
         stack_action._monitor_method = "wait"
     return stack_action
+
+
+def start_recording(*, task: str = "") -> Action:
+    """Action to start recording an episode, which lasts until `stop_recording`.
+
+    ```python
+    launcher.enable_recording(components=[arm_policy])
+    launcher.on(record_pressed, start_recording(task="pick up the cup"))
+    launcher.on(stop_pressed, stop_recording())
+    ```
+
+    :param task: What is done in the episode
+    :type task: str
+    :rtype: Action
+    """
+    return __routine_action("start_recording", task=task)
+
+
+def stop_recording() -> Action:
+    """Action to end the episode begun with `start_recording`.
+
+    :rtype: Action
+    """
+    return __routine_action("stop_recording")
+
+
+def save_recording(
+    *, before: float = 10.0, after: float = 10.0, reason: str = ""
+) -> Action:
+    """Action to keep the recording of the time around an event as an episode.
+
+    ```python
+    launcher.enable_recording(components=[vision], keep_before=30)
+    launcher.on(person_seen, save_recording(before=10, after=20, reason="person"))
+    ```
+
+    :param before: Seconds to keep from before the event, at most the
+        `keep_before` of `Launcher.enable_recording`
+    :type before: float
+    :param after: Seconds to keep from after the event
+    :type after: float
+    :param reason: Why it is kept
+    :type reason: str
+    :rtype: Action
+    """
+    return __routine_action(
+        "save_recording", before=before, after=after, reason=reason
+    )

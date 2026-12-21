@@ -47,6 +47,7 @@ from ._action_registry import (
 from .routine import Routine, RoutineStatus
 from ..utils import ActionReturnType, destroy_action_entities, parse_action_result
 from ..launch import logger
+from ..launch.recording import TICK_TOPIC
 
 
 def _owning_component(method: Optional[Callable]) -> Optional[str]:
@@ -140,6 +141,8 @@ _SHUTDOWN_GOAL_GRACE = 2.0
 #: Seconds a step's call is given past its own timeout, so the action's watch
 #: is what decides it has taken too long, not the service client
 _CALL_GRACE = 5.0
+
+_NO_RECORDING = "This recipe records nothing, call `enable_recording` on the launcher"
 
 
 def _call_timeout(action) -> float:
@@ -252,6 +255,9 @@ class Monitor(Node):
         "update_parameter",
         "update_parameters",
         "wait",
+        "start_recording",
+        "stop_recording",
+        "save_recording",
     )
 
     def __init__(
@@ -378,6 +384,8 @@ class Monitor(Node):
         # The recipe's plugins, by id, to resolve event topics declared with
         # use_plugin. Handed over by the Launcher, see `set_plugins`
         self._plugins: Dict[str, Any] = {}
+        # The recipe's recording, handed over by the Launcher
+        self._recording: Optional[Any] = None
         # Event topic names fed from a plugin's feedback bus channel, by channel
         self.__plugin_feed_aliases: Dict[str, set] = {}
         self._blackboard_lock = threading.Lock()
@@ -496,6 +504,12 @@ class Monitor(Node):
 
         # Activate event monitoring
         self._activate_event_monitoring()
+
+        # Create a recording tick publisher
+        if self._recording is not None:
+            # A recorder ends a file only when a message comes
+            tick = self.create_publisher(String, TICK_TOPIC, 10)
+            self.create_timer(1.0, lambda: tick.publish(String()))
 
         # Create main services clients
         if self._service_components is not None:
@@ -2513,6 +2527,46 @@ class Monitor(Node):
         if routine is None:
             return False, f"Unknown routine '{routine_name}'"
         return routine.abort(reason)
+
+    def set_recording(self, recording: Any) -> None:
+        """Install the recording the episode actions work on.
+
+        :param recording: The recipe's recording, kept by the Launcher
+        """
+        self._recording = recording
+
+    def start_recording(self, task: str = "", **_) -> ActionReturnType:
+        """Start recording an episode, until `stop_recording`
+
+        :param task: What is done in the episode
+        :rtype: ActionReturnType
+        """
+        if self._recording is None:
+            return False, _NO_RECORDING
+        return self._recording.start_episode(task)
+
+    def stop_recording(self, **_) -> ActionReturnType:
+        """End the episode begun with `start_recording`
+
+        :rtype: ActionReturnType
+        """
+        if self._recording is None:
+            return False, _NO_RECORDING
+        return self._recording.stop_episode()
+
+    def save_recording(
+        self, before: float = 10.0, after: float = 10.0, reason: str = "", **_
+    ) -> ActionReturnType:
+        """Keep the time around this moment as an episode
+
+        :param before: Seconds to keep from before
+        :param after: Seconds to keep from after
+        :param reason: Why it is kept
+        :rtype: ActionReturnType
+        """
+        if self._recording is None:
+            return False, _NO_RECORDING
+        return self._recording.keep_episode(float(before), float(after), reason)
 
     def get_routine_state(self, routine_name: str, **_) -> ActionReturnType:
         """Where a routine has got to, as JSON
