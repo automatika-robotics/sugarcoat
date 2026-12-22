@@ -343,7 +343,11 @@ class Recording:
             if episode.end is None or episode.end > now:
                 episode.end, episode.end_date = now, self._date(now)
                 episode.status = "cut_short"
-        self._update(recorders_ended=True)
+        try:
+            self._update(recorders_ended=True)
+        except Exception:
+            # Log the error and go on to free the memory
+            logger.exception("Error in the last check of the recording")
         if self._unsaved:
             logger.error(
                 f"Could not save {len(self._unsaved)} recording episodes completely to "

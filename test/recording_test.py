@@ -411,6 +411,20 @@ def test_an_error_in_one_check_does_not_end_the_recording(running, monkeypatch):
     assert played.in_memory() == []
 
 
+def test_an_error_in_the_last_check_still_frees_the_memory(running, monkeypatch):
+    played = running()
+    played.start_episode("walk")
+    played.write()
+
+    def fail(recorders_ended):
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(played, "_find_finished_files", fail)
+    played.close()
+
+    assert not played.directory.exists()
+
+
 def test_an_episode_is_cut_short_when_the_recipe_ends(running):
     played = running()
     played.start_episode("walk")
