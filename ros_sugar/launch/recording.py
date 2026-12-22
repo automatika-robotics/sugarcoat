@@ -47,6 +47,9 @@ _QUEUE_SIZE = {STATE: 2000, SENSORS: 60}
 # Seconds between two looks at the files of the recorders
 _CHECK_PERIOD = 0.5
 
+# Seconds a started episode begins before its action runs
+_START_LEAD = 1.0
+
 # An MCAP file starts and ends with these bytes
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 
@@ -263,7 +266,8 @@ class Recording:
         )
 
     def start_episode(self, task: str = "") -> ActionReturnType:
-        """Starts an episode that lasts until `stop_episode`
+        """Starts an episode that lasts until `stop_episode`. It begins a little
+        earlier, to hold the message that triggered it
 
         :param task: What is done in the episode
         :type task: str
@@ -271,7 +275,9 @@ class Recording:
         with self._lock:
             if any(episode.end is None for episode in self._unsaved):
                 return False, "A recording episode is already running, stop it first"
-            return self._add_episode({"task": task}, time.monotonic(), None)
+            # Begin before the action, with what is still in memory
+            start = max(time.monotonic() - _START_LEAD, self._available_from)
+            return self._add_episode({"task": task}, start, None)
 
     def stop_episode(self) -> ActionReturnType:
         """Ends the episode begun with `start_episode`"""
@@ -338,11 +344,6 @@ class Recording:
         when the recorders have ended"""
         self._closing.set()
         self._thread.join()
-        now = time.monotonic()
-        for episode in self._unsaved:
-            if episode.end is None or episode.end > now:
-                episode.end, episode.end_date = now, self._date(now)
-                episode.status = "cut_short"
         try:
             self._update(recorders_ended=True)
         except Exception:
@@ -376,6 +377,15 @@ class Recording:
     def _update(self, recorders_ended: bool = False) -> None:
         """Called in thread"""
         self._find_finished_files(recorders_ended)
+        if recorders_ended:
+            # Cut the episodes still recorded where the files end
+            files = self._in_memory + self._on_disk
+            files_end = max((file.end for file in files), default=time.monotonic())
+            for episode in self._unsaved:
+                if episode.end is None or episode.end > files_end:
+                    episode.end = max(files_end, episode.start)
+                    episode.end_date = self._date(episode.end)
+                    episode.status = "cut_short"
         try:
             self._save_episodes()
             self._disk_warning_given = False

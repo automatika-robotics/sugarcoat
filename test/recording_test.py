@@ -296,6 +296,28 @@ def test_an_event_keeps_what_was_before_it_and_shares_files(running):
     assert "state_0.mcap" in played.in_memory()
 
 
+def test_a_started_episode_holds_what_came_just_before_it(running):
+    played = running()
+    played.write()
+    called = datetime.now().astimezone()
+    assert played.start_episode()[0]
+    played.write()
+
+    episode = played.episode(1)
+    assert datetime.fromisoformat(episode["start"]) < called
+    assert set(both(0)) <= set(episode["files"])
+
+
+def test_a_started_episode_does_not_claim_what_was_deleted(running):
+    created = datetime.now().astimezone()
+    played = running(keep_before=0.0)
+    played.write()
+    assert played.in_memory() == []
+    assert played.start_episode()[0]
+    played.write()
+    assert datetime.fromisoformat(played.episode(1)["start"]) > created
+
+
 def test_one_started_episode_at_a_time(running):
     played = running()
     assert not played.stop_episode()[0]
@@ -439,6 +461,26 @@ def test_an_episode_is_cut_short_when_the_recipe_ends(running):
     assert played.on_disk() == sorted(episode["files"])
     assert "state_1.mcap" in episode["files"]
     assert not played.directory.exists()
+
+
+def test_a_cut_short_episode_ends_where_its_files_end(running):
+    played = running()
+    played.start_episode("walk")
+    played.write()
+    # The recipe takes long to end after the recorders
+    time.sleep(0.4)
+    assert played.keep_episode(before=0, after=1, reason="late")[0]
+    closing = datetime.now().astimezone()
+    played.close()
+
+    first, late = played.episode(1), played.episode(2)
+    assert first["status"] == late["status"] == "cut_short"
+    assert datetime.fromisoformat(first["end"]) < closing - timedelta(seconds=0.2)
+    assert sorted(first["files"]) == both(0)
+    # Nothing was recorded for the one that came after the files
+    length = datetime.fromisoformat(late["end"]) - datetime.fromisoformat(late["start"])
+    assert abs(length) < timedelta(seconds=0.01)
+    assert late["files"] == []
 
 
 def test_memory_limit(running):

@@ -674,6 +674,8 @@ def wait(*, duration: float, name: Optional[str] = None) -> Action:
 
 def start_recording(*, task: str = "") -> Action:
     """Action to start recording an episode, which lasts until `stop_recording`.
+    The episode begins one second before the action, to hold the message that
+    triggered it.
 
     ```python
     launcher.enable_recording(components=[arm_policy])
