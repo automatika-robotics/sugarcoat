@@ -47,9 +47,10 @@ from launch_ros.actions import PushRosNamespace
 from lifecycle_msgs.msg import Transition
 from rclpy import logging
 from rclpy.lifecycle.managed_entity import ManagedEntity
+from rclpy.qos import DurabilityPolicy
 
 from . import logger
-from .recording import SENSORS, STATE, Recording, carries_raw_bytes
+from .recording import SENSORS, STATE, TF_STATIC, Recording, carries_raw_bytes
 from .signals import sigterm_shuts_down
 from .system_info import (
     serialize_component,
@@ -2212,17 +2213,30 @@ class Launcher:
                     continue
                 topics[topic.name] = topic
 
-        recorded = {STATE: ["/tf", "/tf_static"], SENSORS: []}
+        recorded = {STATE: ["/tf", TF_STATIC], SENSORS: []}
+        # Topics that are sent once go to the first recorder, whose files are small
+        sent_once = {STATE: [TF_STATIC], SENSORS: []}
         for name, topic in topics.items():
-            if not topic.use_plugin:
-                recorder = SENSORS if carries_raw_bytes(topic.ros_msg_type) else STATE
-                recorded[recorder].append(self._resolved_topic_name(name))
+            if topic.use_plugin:
+                continue
+            name = self._resolved_topic_name(name)
+            # add latched topics to state recordings
+            if topic.qos_profile.durability == DurabilityPolicy.TRANSIENT_LOCAL:
+                sent_once[STATE].append(name)
+                recorded[STATE].append(name)
+            # raw bytes to sensor recordings
+            elif carries_raw_bytes(topic.ros_msg_type):
+                recorded[SENSORS].append(name)
+            else:
+                recorded[STATE].append(name)
 
         self._recording = Recording(*self._recording_limits)
         for recorder, names in recorded.items():
             if names:
                 logger.info(f"Recording {', '.join(names)}")
-                self._launch_group.append(self._recording.recorder(recorder, names))
+                self._launch_group.append(
+                    self._recording.recorder(recorder, names, sent_once[recorder])
+                )
 
     def _setup_external_processors(self, component: BaseComponent) -> None:
         """Serve the component's external processors to its own process"""

@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import Dict, Iterable, List, Literal, Optional
+from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 import yaml
 from attrs import define, field
@@ -34,6 +34,9 @@ RECORDINGS = "~/emos/recordings"
 
 # Published every second by the Monitor
 TICK_TOPIC = "/recording_tick"
+
+# Topic of the fixed transforms
+TF_STATIC = "/tf_static"
 
 # Recorder names. Messages carrying raw bytes go to the second one
 STATE, SENSORS = "state", "sensors"
@@ -137,6 +140,8 @@ class _Episode:
     status: Literal["recording", "saved", "cut_short", "incomplete"] = "recording"
     files: List[str] = field(factory=list)
     lost_files: List[str] = field(factory=list)
+    # File with what was sent once before the episode
+    sent_once: Optional[str] = None
     _written: Optional[Dict] = None
 
     def needs(self, file: _File) -> bool:
@@ -153,6 +158,8 @@ class _Episode:
         }
         if self.lost_files:
             content["lost_files"] = list(self.lost_files)
+        if self.sent_once:
+            content["sent_once"] = self.sent_once
         if content == self._written:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,6 +177,8 @@ class Recording:
 
     The recorders write short files to memory. A thread moves the ones an episode
     needs to disk, and deletes the others when they are too old for a new episode.
+    Messages that are sent once are kept apart, and saved in a file of their own
+    with every episode.
     """
 
     def __init__(self, keep_before: float, max_memory: float) -> None:
@@ -204,6 +213,17 @@ class Recording:
         self._last_check = self._available_from
         # When the file a recorder is writing was started, at the earliest
         self._open_since: Dict[str, float] = {}
+
+        # Topics sent once, by recorder
+        self._sent_once: Dict[str, Set[str]] = {}
+        # Newest message of each of them, as type, data and time
+        self._sent_once_messages: Dict[str, Tuple[str, bytes, int]] = {}
+        # Fixed transforms of all nodes, by frame
+        self._fixed_transforms: Dict[str, Any] = {}
+        # File on disk with these messages. None after a new message
+        self._sent_once_file: Optional[str] = None
+        self._sent_once_files = 0
+
         self._in_memory: List[_File] = []
         self._on_disk: List[_File] = []
         self._memory_warning_given = False
@@ -219,9 +239,21 @@ class Recording:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def recorder(self, name: str, topics: Iterable[str]) -> ExecuteProcess:
-        """Adds a recorder"""
+    def recorder(
+        self, name: str, topics: Iterable[str], sent_once: Iterable[str] = ()
+    ) -> ExecuteProcess:
+        """Adds a recorder
+
+        :param name: `STATE` or `SENSORS`
+        :type name: str
+        :param topics: Full names of the topics to record
+        :type topics: Iterable[str]
+        :param sent_once: The topics among them that are sent once
+        :type sent_once: Iterable[str]
+        """
         self._open_since[name] = self._available_from
+        if sent_once:
+            self._sent_once[name] = set(sent_once)
         # The memory limit deletes whole files so new file is at most 1/8 of it
         return recorder_process(
             name,
@@ -326,8 +358,16 @@ class Recording:
 
     def _run(self) -> None:
         """Run in thread"""
+        failed = False
         while not self._closing.wait(_CHECK_PERIOD):
-            self._update()
+            try:
+                self._update()
+                failed = False
+            except Exception:
+                # Log the error once and keep the thread running
+                if not failed:
+                    logger.exception("Error in the recording thread, trying again")
+                failed = True
 
     def _update(self, recorders_ended: bool = False) -> None:
         """Called in thread"""
@@ -350,7 +390,7 @@ class Recording:
         now = time.monotonic()
         known = {file.path for file in self._in_memory}
         for recorder, open_since in list(self._open_since.items()):
-            finished = []
+            finished = {}
             for path in (self.directory / recorder).glob("*.mcap"):
                 if path in known:
                     continue
@@ -361,8 +401,11 @@ class Recording:
                     file.seek(max(size - len(_MCAP_MAGIC), 0))
                     closed = size > len(_MCAP_MAGIC) and file.read() == _MCAP_MAGIC
                 if closed or recorders_ended:
-                    finished.append(path)
+                    finished[path] = closed
             for path in sorted(finished, key=os.path.getmtime):
+                # Keep the messages sent once that a closed file holds
+                if finished[path] and recorder in self._sent_once:
+                    self._keep_sent_once(path, self._sent_once[recorder])
                 self._in_memory.append(
                     _File(path, open_since, time.monotonic(), path.stat().st_size)
                 )
@@ -373,12 +416,101 @@ class Recording:
                 self._open_since[recorder] = self._last_check
         self._last_check = now
 
+    def _keep_sent_once(self, path: Path, topics: Set[str]) -> None:
+        """Keeps the newest message of each topic sent once that a file holds. The
+        fixed transforms of all nodes are joined into one message"""
+        # NOTE: Import here to keep rosbag2_py out of the component processes
+        import rosbag2_py
+        from rclpy.serialization import deserialize_message, serialize_message
+        from tf2_msgs.msg import TFMessage
+
+        try:
+            reader = rosbag2_py.SequentialReader()
+            reader.open(
+                rosbag2_py.StorageOptions(uri=str(path), storage_id="mcap"),
+                rosbag2_py.ConverterOptions("", ""),
+            )
+            # Get the types of the topics with messages from the summary of the file
+            types = {
+                topic.topic_metadata.name: topic.topic_metadata.type
+                for topic in reader.get_metadata().topics_with_message_count
+                if topic.message_count and topic.topic_metadata.name in topics
+            }
+            if not types:
+                return
+            reader.set_filter(rosbag2_py.StorageFilter(topics=list(types)))
+            # NOTE: read_next is deprecated from Lyrical on
+            read_next = getattr(reader, "read_next_ext", reader.read_next)
+            while reader.has_next():
+                topic, data, stamp = read_next()[:3]
+                # Join the fixed transforms with the ones of the other nodes
+                if topic == TF_STATIC:
+                    for transform in deserialize_message(data, TFMessage).transforms:
+                        self._fixed_transforms[transform.child_frame_id] = transform
+                    data = serialize_message(
+                        TFMessage(transforms=list(self._fixed_transforms.values()))
+                    )
+                # Keep a message that differs, for a new file
+                kept = self._sent_once_messages.get(topic, ())
+                if kept[:2] != (types[topic], data):
+                    self._sent_once_messages[topic] = (types[topic], data, stamp)
+                    self._sent_once_file = None
+        except RuntimeError as e:
+            # Skip a file that cannot be read
+            logger.error(f"Cannot read what was sent once from {path.name}: {e}")
+
+    def _write_sent_once(self) -> str:
+        """Writes the messages sent once to a file on disk, unless the last file
+        has them already. Returns the name of the file"""
+        if not self._sent_once_messages:
+            return ""
+        if self._sent_once_file:
+            return self._sent_once_file
+        # NOTE: Import here to keep rosbag2_py out of the component processes
+        import rosbag2_py
+
+        # Write the file in memory with the ROS writer
+        bag = self.directory / "sent_once"
+        shutil.rmtree(bag, ignore_errors=True)
+        try:
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(
+                rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
+                rosbag2_py.ConverterOptions("", ""),
+            )
+            for number, topic in enumerate(self._sent_once_messages):
+                kind, data, stamp = self._sent_once_messages[topic]
+                about = {"name": topic, "type": kind, "serialization_format": "cdr"}
+                try:
+                    writer.create_topic(rosbag2_py.TopicMetadata(**about))
+                except TypeError:
+                    # NOTE: A topic needs an id after Humble
+                    writer.create_topic(rosbag2_py.TopicMetadata(id=number, **about))
+                writer.write(topic, data, stamp)
+            writer.close()
+        except RuntimeError as e:
+            # Raise as a disk error, to be tried again at the next update
+            raise OSError(str(e)) from e
+        # Copy the file to disk
+        name = f"sent_once_{self._sent_once_files}.mcap"
+        self._copy_to_disk(next(bag.glob("*.mcap")), name)
+        shutil.rmtree(bag)
+        self._sent_once_files += 1
+        self._sent_once_file = name
+        return name
+
     def _save_episodes(self) -> None:
         """Moves what the episodes need to disk and writes the episode files"""
         with self._lock:
             episodes = list(self._unsaved)  # create copy to run loop without lock
         for episode in episodes:
             episode.write()
+            # Add what was sent once when the files from before the episode are read
+            if episode.sent_once is None and all(
+                self._open_since[recorder] > episode.start
+                for recorder in self._sent_once
+            ):
+                episode.sent_once = self._write_sent_once()
             while file := next(filter(episode.needs, self._in_memory), None):
                 self._move_to_disk(file)
                 # Copying can take long enough for the memory to fill up
@@ -403,19 +535,22 @@ class Recording:
                     self._unsaved.remove(episode)
 
     def _move_to_disk(self, file: _File) -> None:
-        target = self.episodes_directory / file.path.name
+        self._copy_to_disk(file.path, file.path.name)
+        file.path.unlink()
+        self._in_memory.remove(file)
+        self._on_disk.append(file)
+
+    def _copy_to_disk(self, path: Path, name: str) -> None:
+        target = self.episodes_directory / name
         partial = target.with_suffix(".part")
         try:
-            shutil.copyfile(file.path, partial)
+            shutil.copyfile(path, partial)
             with open(partial, "rb+") as copy:
                 os.fsync(copy.fileno())
             os.replace(partial, target)
         except OSError:
             partial.unlink(missing_ok=True)
             raise
-        file.path.unlink()
-        self._in_memory.remove(file)
-        self._on_disk.append(file)
 
     def _free_memory(self) -> None:
         """Deletes files that are too old for a new episode, and the oldest ones

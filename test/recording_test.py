@@ -12,13 +12,18 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import rosbag2_py
+from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
+from rclpy.qos import DurabilityPolicy
+from rclpy.serialization import deserialize_message, serialize_message
 from sensor_msgs.msg import CompressedImage, Image, JointState, LaserScan, PointCloud2
 from std_msgs.msg import ByteMultiArray, String
 from tf2_msgs.msg import TFMessage
 
 from ros_sugar import Launcher
 from ros_sugar.actions import save_recording, start_recording, stop_recording
+from ros_sugar.config import QoSConfig
 from ros_sugar.core import BaseComponent, Monitor
 from ros_sugar.io import Topic
 from ros_sugar.launch import recording
@@ -121,6 +126,22 @@ def test_topics_of_a_plugin_and_fixed_inputs_are_left_out(recorded):
     assert recorded(launcher) == {"state": ["/tf", "/tf_static"]}
 
 
+def test_a_latched_topic_is_recorded_as_sent_once(recorded):
+    latched = QoSConfig(durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    launcher = Launcher()
+    launcher.enable_recording(
+        topics=[
+            Topic(name="recorded_map", msg_type="OccupancyGrid", qos_profile=latched),
+            Topic(name="recorded_costmap", msg_type="OccupancyGrid"),
+        ]
+    )
+    assert recorded(launcher) == {
+        "state": ["/tf", "/tf_static", "/recorded_map"],
+        "sensors": ["/recorded_costmap"],
+    }
+    assert launcher._recording._sent_once == {"state": {"/tf_static", "/recorded_map"}}
+
+
 def test_something_has_to_be_named():
     with pytest.raises(ValueError):
         Launcher().enable_recording()
@@ -136,13 +157,18 @@ def running(monkeypatch, tmp_path):
     class Played(Recording):
         files = 0
 
-        def write(self, size=1000, seconds=0.1):
-            """One file of both recorders, written for some time, then closed"""
+        def write(self, size=1000, seconds=0.1, sent_once=()):
+            """One file of both recorders, written for some time, then closed. A
+            recorder with topics that are sent once writes a real file, with the
+            given messages of them as (topic, message)"""
             paths = []
             for name in ("state", "sensors"):
                 (self.directory / name).mkdir(exist_ok=True)
                 paths.append(self.directory / name / f"{name}_{self.files}.mcap")
-                paths[-1].write_bytes(recording._MCAP_MAGIC + bytes(size))
+                content = recording._MCAP_MAGIC + bytes(size) + recording._MCAP_MAGIC
+                if name in self._sent_once:
+                    content = real_file(tmp_path / "bag", sent_once)
+                paths[-1].write_bytes(content[: -len(recording._MCAP_MAGIC)])
             self.files += 1
             time.sleep(seconds)
             for path in paths:
@@ -150,6 +176,11 @@ def running(monkeypatch, tmp_path):
                     file.write(recording._MCAP_MAGIC)
             # Seen by the thread
             time.sleep(0.06)
+
+        def sent_once(self, number):
+            """The messages in the file an episode names for what was sent once"""
+            path = self.episodes_directory / self.episode(number)["sent_once"]
+            return messages_in(path)
 
         def in_memory(self):
             return sorted(path.name for path in self.directory.glob("*/*.mcap"))
@@ -163,11 +194,11 @@ def running(monkeypatch, tmp_path):
 
     started = []
 
-    def start(keep_before=30.0, max_memory=1.0):
+    def start(keep_before=30.0, max_memory=1.0, sent_once=()):
         played = Played(keep_before, max_memory)
         started.append(played)
-        for name in ("state", "sensors"):
-            played.recorder(name, [])
+        played.recorder("state", [], sent_once)
+        played.recorder("sensors", [])
         return played
 
     yield start
@@ -178,6 +209,45 @@ def running(monkeypatch, tmp_path):
 
 def both(*numbers):
     return sorted(f"{name}_{i}.mcap" for i in numbers for name in ("state", "sensors"))
+
+
+def real_file(bag, messages):
+    """The bytes of a file as a recorder writes it, with (topic, message) pairs"""
+    shutil.rmtree(bag, ignore_errors=True)
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(
+        rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
+        rosbag2_py.ConverterOptions("", ""),
+    )
+    for number, (topic, message) in enumerate(messages):
+        package = type(message).__module__.split(".")[0]
+        about = {
+            "name": topic,
+            "type": f"{package}/msg/{type(message).__name__}",
+            "serialization_format": "cdr",
+        }
+        try:
+            writer.create_topic(rosbag2_py.TopicMetadata(**about))
+        except TypeError:
+            writer.create_topic(rosbag2_py.TopicMetadata(id=number, **about))
+        writer.write(topic, serialize_message(message), time.time_ns())
+    writer.close()
+    return next(bag.glob("*.mcap")).read_bytes()
+
+
+def messages_in(path):
+    """The messages of the map and the fixed transforms in a file, by topic"""
+    reader = rosbag2_py.SequentialReader()
+    reader.open(
+        rosbag2_py.StorageOptions(uri=str(path), storage_id="mcap"),
+        rosbag2_py.ConverterOptions("", ""),
+    )
+    types = {"/map": OccupancyGrid, "/tf_static": TFMessage}
+    messages = {}
+    while reader.has_next():
+        topic, data = reader.read_next()[:2]
+        messages.setdefault(topic, []).append(deserialize_message(data, types[topic]))
+    return messages
 
 
 def test_an_episode_is_moved_to_disk_and_the_rest_deleted(running):
@@ -235,6 +305,110 @@ def test_one_started_episode_at_a_time(running):
     assert played.stop_episode()[0]
     assert not played.stop_episode()[0]
     assert played.start_episode()[0]
+
+
+def test_what_is_sent_once_is_saved_with_every_episode(running):
+    played = running(keep_before=0.0, sent_once=["/map", "/tf_static"])
+    grid = OccupancyGrid()
+    grid.info.width = 3
+    camera = TFMessage(transforms=[TransformStamped(child_frame_id="camera")])
+
+    # Start before the file with them is closed
+    assert played.start_episode()[0]
+    played.write(sent_once=[("/map", grid), ("/tf_static", camera)])
+    assert played.stop_episode()[0]
+    played.write()
+    played.write()
+    # Start when that file is long deleted
+    assert played.start_episode()[0]
+    played.write()
+    assert played.stop_episode()[0]
+    played.write()
+    played.write()
+
+    for number in (1, 2):
+        episode = played.episode(number)
+        assert episode["status"] == "saved"
+        assert episode["sent_once"] == "sent_once_0.mcap"
+        assert "sent_once_0.mcap" not in episode["files"]
+    assert "state_0.mcap" not in played.episode(2)["files"]
+    assert played.in_memory() == []
+    (saved,) = played.sent_once(2)["/map"]
+    assert saved.info.width == 3
+    (saved,) = played.sent_once(2)["/tf_static"]
+    assert [transform.child_frame_id for transform in saved.transforms] == ["camera"]
+
+
+def test_fixed_transforms_of_all_nodes_are_saved_as_one_message(running):
+    played = running(keep_before=0.0, sent_once=["/tf_static"])
+    camera = TFMessage(transforms=[TransformStamped(child_frame_id="camera")])
+    lidar = TFMessage(transforms=[TransformStamped(child_frame_id="lidar")])
+    played.write(sent_once=[("/tf_static", camera)])
+    played.write(sent_once=[("/tf_static", lidar)])
+
+    assert played.keep_episode(before=0, after=0)[0]
+    played.write()
+    played.write()
+    (saved,) = played.sent_once(1)["/tf_static"]
+    assert [transform.child_frame_id for transform in saved.transforms] == [
+        "camera",
+        "lidar",
+    ]
+
+
+def test_a_new_file_is_written_only_for_a_message_that_differs(running):
+    played = running(keep_before=0.0, sent_once=["/map"])
+    old, new = OccupancyGrid(), OccupancyGrid()
+    new.info.width = 5
+    for grid in (old, old, new):
+        played.write(sent_once=[("/map", grid)])
+        assert played.keep_episode(before=0, after=0)[0]
+        played.write()
+        played.write()
+
+    assert [played.episode(number)["sent_once"] for number in (1, 2, 3)] == [
+        "sent_once_0.mcap",
+        "sent_once_0.mcap",
+        "sent_once_1.mcap",
+    ]
+    (saved,) = played.sent_once(3)["/map"]
+    assert saved.info.width == 5
+
+
+def test_a_damaged_file_is_skipped_for_what_is_sent_once(running):
+    played = running(keep_before=0.0, sent_once=["/map"])
+    (played.directory / "state").mkdir()
+    damaged = recording._MCAP_MAGIC + bytes(1000) + recording._MCAP_MAGIC
+    (played.directory / "state" / "state_damaged.mcap").write_bytes(damaged)
+    time.sleep(0.1)
+
+    assert played.keep_episode(before=0, after=0)[0]
+    played.write()
+    played.write()
+    assert played.episode(1)["status"] == "saved"
+    assert "sent_once" not in played.episode(1)
+
+
+def test_an_error_in_one_check_does_not_end_the_recording(running, monkeypatch):
+    played = running(keep_before=0.0)
+    find, failed = played._find_finished_files, []
+
+    def fail_once(recorders_ended):
+        if not failed:
+            failed.append(True)
+            raise ValueError("unexpected")
+        find(recorders_ended)
+
+    monkeypatch.setattr(played, "_find_finished_files", fail_once)
+    assert played.start_episode("pick up the cup")[0]
+    played.write()
+    assert played.stop_episode()[0]
+    played.write()
+    played.write()
+
+    assert failed
+    assert played.episode(1)["status"] == "saved"
+    assert played.in_memory() == []
 
 
 def test_an_episode_is_cut_short_when_the_recipe_ends(running):
@@ -324,11 +498,14 @@ RECIPE = textwrap.dedent(
     from ros_sugar.actions import start_recording
     from ros_sugar.core import BaseComponent, Event
     from ros_sugar.io import Topic
+    from ros_sugar.launch import recording
 
+    # Use short files, so that the first ones are too old for the episode
+    recording.FILE_DURATION = 1
     task = Topic(name="recording_task", msg_type="String")
     launcher = Launcher()
     launcher.add_pkg([BaseComponent(component_name="recorded_component")])
-    launcher.enable_recording(topics=[task])
+    launcher.enable_recording(topics=[task], keep_before=1)
     launcher.on(Event(task, handle_once=True), start_recording(task=task.msg.data))
     launcher.bringup()
     """
@@ -338,53 +515,68 @@ RECIPE = textwrap.dedent(
 def test_a_recipe_records_an_episode_on_an_event(tmp_path):
     """With SIGINT ignored, as in a recipe started from a background process: the
     recorder then never sees SIGINT, and has to be stopped without being killed"""
+    from ament_index_python.packages import get_package_prefix
     from rosbag2_py import ConverterOptions, SequentialReader, StorageOptions
 
     script = tmp_path / "recipe.py"
     script.write_text(RECIPE)
     memory = Path("/dev/shm")
     buffers = set(memory.glob("ros_sugar_recording_*"))
+    # Send a fixed transform once
+    fixed = subprocess.Popen(
+        [get_package_prefix("tf2_ros") + "/lib/tf2_ros/static_transform_publisher"]
+        + ["--frame-id", "base", "--child-frame-id", "camera"],
+        stderr=subprocess.DEVNULL,
+    )
     recipe = subprocess.Popen(
         [sys.executable, str(script)],
         env={**os.environ, "HOME": str(tmp_path)},
         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
     )
-    publisher = subprocess.Popen(
-        ["ros2", "topic", "pub", "--rate", "100", "/recording_task"]
-        + ["std_msgs/msg/String", "{data: hello}"],
-        stdout=subprocess.DEVNULL,
-    )
+    publisher = None
     try:
-        found, recorders = [], []
+        found, files = [], set()
         deadline = time.monotonic() + 60
-        while not (found and recorders) and time.monotonic() < deadline:
+        while not found and time.monotonic() < deadline:
             time.sleep(0.5)
-            found = list(tmp_path.glob("emos/recordings/*/episode_1.json"))
-            # The episode can start before the recorder does
-            recorders = [
-                buffer
+            files.update(
+                file
                 for buffer in set(memory.glob("ros_sugar_recording_*")) - buffers
-                if list(buffer.glob("state/*.mcap"))
-            ]
-        assert found and recorders
+                for file in buffer.glob("state/*.mcap")
+            )
+            # Start the episode when the first files are too old for it
+            if publisher is None and len(files) > 3:
+                publisher = subprocess.Popen(
+                    ["ros2", "topic", "pub", "--rate", "100", "/recording_task"]
+                    + ["std_msgs/msg/String", "{data: hello}"],
+                    stdout=subprocess.DEVNULL,
+                )
+            found = list(tmp_path.glob("emos/recordings/*/episode_1.json"))
+        assert found
         time.sleep(4)
         recipe.terminate()
         recipe.wait(30)
     finally:
         recipe.kill()
-        publisher.kill()
+        fixed.kill()
+        if publisher:
+            publisher.kill()
 
     assert set(memory.glob("ros_sugar_recording_*")) <= buffers
     episode = json.loads(found[0].read_text())
     assert episode["task"] == "hello"
     assert episode["status"] == "cut_short"
-    messages = 0
-    for name in episode["files"]:
+    messages = {}
+    for name in [*episode["files"], episode["sent_once"]]:
         reader = SequentialReader()
         reader.open(
             StorageOptions(uri=str(found[0].parent / name), storage_id="mcap"),
             ConverterOptions("", ""),
         )
+        messages[name] = []
         while reader.has_next():
-            messages += reader.read_next()[0] == "/recording_task"
-    assert messages > 100
+            messages[name].append(reader.read_next()[0])
+    assert sum(topics.count("/recording_task") for topics in messages.values()) > 100
+    # Check that the fixed transform is saved in a file of its own
+    assert messages[episode["sent_once"]] == ["/tf_static"]
+    assert all("/tf_static" not in messages[name] for name in episode["files"])
