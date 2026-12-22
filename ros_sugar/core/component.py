@@ -718,12 +718,12 @@ class BaseComponent(lifecycle.Node):
         return self.__health_status_topic
 
     @property
-    def recording_topics(self) -> List[Topic]:
+    def recording_topics(self) -> Sequence[Topic]:
         """Get the topics a recording of the component adds to its inputs and outputs.
         Published only when ``config._recorded`` is set
 
         :return: Topics published for a recording
-        :rtype: List[Topic]
+        :rtype: Sequence[Topic]
         """
         return []
 
