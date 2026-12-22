@@ -2198,9 +2198,12 @@ class Launcher:
         # get topics in the order given without any duplicates
         topics = {topic.name: topic for topic in self._recorded_topics}
         for component in self._recorded_components:
+            # let the component know that it is recorded
+            component.config._recorded = True
             for topic in [
                 *(getattr(component, "in_topics", None) or []),
                 *(getattr(component, "out_topics", None) or []),
+                *component.recording_topics,  # any additional topics defined by the component
             ]:
                 # skip fixed inputs
                 if topic.name in topics or hasattr(topic, "fixed"):

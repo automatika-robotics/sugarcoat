@@ -181,6 +181,24 @@ def test_no_action_is_recorded_of_a_component_that_serves_none(recorded):
     assert "--include-hidden-topics" not in cmd
 
 
+def test_a_recorded_component_is_told_and_names_more_topics(recorded):
+    class Planner(BaseComponent):
+        @property
+        def recording_topics(self):
+            return [Topic(name="planner/steps", msg_type="String")]
+
+    component = Planner(component_name="planner")
+    other = BaseComponent(component_name="other")
+    launcher = Launcher()
+    launcher.enable_recording(components=[component])
+    assert recorded(launcher) == {"state": ["/tf", "/tf_static", "/planner/steps"]}
+    assert not other.config._recorded
+    # Check that the process of the component gets to know it
+    config = type(component.config)()
+    config.from_json(component._config_json)
+    assert config._recorded
+
+
 def test_something_has_to_be_named():
     with pytest.raises(ValueError):
         Launcher().enable_recording()

@@ -350,6 +350,10 @@ class BaseComponentConfig(BaseConfig):
         alias="_lifecycle_state_transition_timeout",
     )  # Component wait time for node to come back online after restart (used to avoid infinite loops). Recommended to use a high value
 
+    _recorded: bool = field(
+        default=False, alias="_recorded"
+    )  # Set by the Launcher when the recipe records the component
+
     wait_for_restart_time: float = field(
         default=6000.0,
         validator=base_validators.in_range(min_value=10.0, max_value=1e9),

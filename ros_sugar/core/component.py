@@ -717,6 +717,16 @@ class BaseComponent(lifecycle.Node):
         """
         return self.__health_status_topic
 
+    @property
+    def recording_topics(self) -> List[Topic]:
+        """Get the topics a recording of the component adds to its inputs and outputs.
+        Published only when ``config._recorded`` is set
+
+        :return: Topics published for a recording
+        :rtype: List[Topic]
+        """
+        return []
+
     def inspect_component(self) -> str:
         """Returns a string representation of the component's configuration, including its inputs, outputs, and other relevant details.
 
