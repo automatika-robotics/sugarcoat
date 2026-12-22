@@ -19,11 +19,12 @@ from rclpy.qos import DurabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
 from sensor_msgs.msg import CompressedImage, Image, JointState, LaserScan, PointCloud2
 from std_msgs.msg import ByteMultiArray, String
+from tf2_msgs.action import LookupTransform
 from tf2_msgs.msg import TFMessage
 
 from ros_sugar import Launcher
 from ros_sugar.actions import save_recording, start_recording, stop_recording
-from ros_sugar.config import QoSConfig
+from ros_sugar.config import ComponentRunType, QoSConfig
 from ros_sugar.core import BaseComponent, Monitor
 from ros_sugar.io import Topic
 from ros_sugar.launch import recording
@@ -140,6 +141,44 @@ def test_a_latched_topic_is_recorded_as_sent_once(recorded):
         "sensors": ["/recorded_costmap"],
     }
     assert launcher._recording._sent_once == {"state": {"/tf_static", "/recorded_map"}}
+
+
+@pytest.mark.parametrize(
+    "distro, names_the_action",
+    [("humble", False), ("jazzy", False), ("kilted", True), ("lyrical", False)],
+)
+def test_the_action_of_a_component_is_recorded(
+    recorded, monkeypatch, distro, names_the_action
+):
+    monkeypatch.setenv("ROS_DISTRO", distro)
+    component = BaseComponent(component_name="arm", main_action_type=LookupTransform)
+    component.run_type = ComponentRunType.ACTION_SERVER
+    launcher = Launcher(namespace="robot")
+    launcher.enable_recording(components=[component])
+
+    action = "/robot/arm/lookup_transform"
+    topics = [
+        "/tf",
+        "/tf_static",
+        f"{action}/_action/feedback",
+        f"{action}/_action/status",
+    ]
+    if names_the_action:
+        topics.append(action)
+    assert recorded(launcher) == {"state": topics}
+    cmd = [part[0].text for part in launcher._launch_group[0].process_description.cmd]
+    assert "--include-hidden-topics" in cmd
+    assert ("--actions" in cmd) == names_the_action
+
+
+def test_no_action_is_recorded_of_a_component_that_serves_none(recorded):
+    # Give the component an action type, without running it as an action server
+    component = BaseComponent(component_name="arm", main_action_type=LookupTransform)
+    launcher = Launcher()
+    launcher.enable_recording(components=[component])
+    assert recorded(launcher) == {"state": ["/tf", "/tf_static"]}
+    cmd = [part[0].text for part in launcher._launch_group[0].process_description.cmd]
+    assert "--include-hidden-topics" not in cmd
 
 
 def test_something_has_to_be_named():
@@ -550,18 +589,32 @@ def test_the_actions_run_on_the_monitor():
 
 RECIPE = textwrap.dedent(
     """
+    from tf2_msgs.action import LookupTransform
+
     from ros_sugar import Launcher
     from ros_sugar.actions import start_recording
+    from ros_sugar.config import ComponentRunType
     from ros_sugar.core import BaseComponent, Event
     from ros_sugar.io import Topic
     from ros_sugar.launch import recording
 
+
+    class Mover(BaseComponent):
+        # Send one feedback message and succeed
+        def main_action_callback(self, goal_handle):
+            goal_handle.publish_feedback(LookupTransform.Feedback())
+            goal_handle.succeed()
+            return LookupTransform.Result()
+
+
     # Use short files, so that the first ones are too old for the episode
     recording.FILE_DURATION = 1
     task = Topic(name="recording_task", msg_type="String")
+    mover = Mover(component_name="mover", main_action_type=LookupTransform)
+    mover.run_type = ComponentRunType.ACTION_SERVER
     launcher = Launcher()
-    launcher.add_pkg([BaseComponent(component_name="recorded_component")])
-    launcher.enable_recording(topics=[task], keep_before=1)
+    launcher.add_pkg([mover])
+    launcher.enable_recording(components=[mover], topics=[task], keep_before=1)
     launcher.on(Event(task, handle_once=True), start_recording(task=task.msg.data))
     launcher.bringup()
     """
@@ -609,6 +662,13 @@ def test_a_recipe_records_an_episode_on_an_event(tmp_path):
                 )
             found = list(tmp_path.glob("emos/recordings/*/episode_1.json"))
         assert found
+        # Send the component a goal inside the episode
+        subprocess.run(
+            ["ros2", "action", "send_goal", "/mover/lookup_transform"]
+            + ["tf2_msgs/action/LookupTransform", "{}"],
+            stdout=subprocess.DEVNULL,
+            timeout=30,
+        )
         time.sleep(4)
         recipe.terminate()
         recipe.wait(30)
@@ -633,6 +693,10 @@ def test_a_recipe_records_an_episode_on_an_event(tmp_path):
         while reader.has_next():
             messages[name].append(reader.read_next()[0])
     assert sum(topics.count("/recording_task") for topics in messages.values()) > 100
+    # Check that the feedback and the status of the goal are in the episode
+    recorded_topics = set().union(*messages.values())
+    assert "/mover/lookup_transform/_action/feedback" in recorded_topics
+    assert "/mover/lookup_transform/_action/status" in recorded_topics
     # Check that the fixed transform is saved in a file of its own
     assert messages[episode["sent_once"]] == ["/tf_static"]
     assert all("/tf_static" not in messages[name] for name in episode["files"])

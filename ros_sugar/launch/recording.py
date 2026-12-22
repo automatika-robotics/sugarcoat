@@ -72,7 +72,11 @@ def carries_raw_bytes(ros_type: type) -> bool:
 
 
 def recorder_process(
-    name: str, topics: Iterable[str], directory: str, max_file_size: int
+    name: str,
+    topics: Iterable[str],
+    directory: str,
+    max_file_size: int,
+    actions: Iterable[str] = (),
 ) -> ExecuteProcess:
     """A ROS recorder in its own process, writing to ``<directory>/<name>``
 
@@ -84,14 +88,21 @@ def recorder_process(
     :type directory: str
     :param max_file_size: Bytes after which a file ends before its duration
     :type max_file_size: int
+    :param actions: Full names of the actions to record the feedback and status of
+    :type actions: Iterable[str]
     """
-    topics = list(topics)
+    topics, actions = list(topics), list(actions)
+    for action in actions:
+        topics += [f"{action}/_action/feedback", f"{action}/_action/status"]
     # Ends with the launcher even if that is killed (not with SIGTERM)
     cmd = ["setpriv", "--pdeathsig", "KILL"]
     cmd += ["ros2", "bag", "record", "--storage", "mcap", "--log-level", "warn"]
     cmd += ["--max-bag-duration", str(FILE_DURATION)]
     cmd += ["--max-bag-size", str(max_file_size)]
     cmd += ["--output", os.path.join(directory, name)]
+    # Allow the topics of an action, which are hidden
+    if actions:
+        cmd += ["--include-hidden-topics"]
 
     # NOTE: Humble cannot say whatever the publisher offers in an override, so there
     # the recorder keeps its own queue size
@@ -107,11 +118,15 @@ def recorder_process(
             yaml.safe_dump({topic: dict(profile) for topic in topics}, file)
         cmd += ["--qos-profile-overrides-path", qos_file]
 
-    if os.environ.get("ROS_DISTRO", "").lower() == "humble":
+    distro = os.environ.get("ROS_DISTRO", "").lower()
+    if distro == "humble":
         cmd += topics
     else:
         cmd += ["--node-name", f"{name}_recorder", "--disable-keyboard-controls"]
         cmd += ["--topics", *topics]
+        # NOTE: Kilted records the topics of an action only when the action is named
+        if actions and distro == "kilted":
+            cmd += ["--actions", *actions]
 
     # NOTE: A recorder started from a background process can ignore SIGINT, so it gets
     # SIGTERM soon after
@@ -243,7 +258,11 @@ class Recording:
         self._thread.start()
 
     def recorder(
-        self, name: str, topics: Iterable[str], sent_once: Iterable[str] = ()
+        self,
+        name: str,
+        topics: Iterable[str],
+        sent_once: Iterable[str] = (),
+        actions: Iterable[str] = (),
     ) -> ExecuteProcess:
         """Adds a recorder
 
@@ -253,6 +272,8 @@ class Recording:
         :type topics: Iterable[str]
         :param sent_once: The topics among them that are sent once
         :type sent_once: Iterable[str]
+        :param actions: Full names of the actions to record the feedback and status of
+        :type actions: Iterable[str]
         """
         self._open_since[name] = self._available_from
         if sent_once:
@@ -263,6 +284,7 @@ class Recording:
             [TICK_TOPIC, *topics],
             str(self.directory),
             self._max_memory // 8,
+            actions,
         )
 
     def start_episode(self, task: str = "") -> ActionReturnType:

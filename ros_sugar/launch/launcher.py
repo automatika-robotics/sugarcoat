@@ -632,6 +632,8 @@ class Launcher:
         max_memory: float = 1.0,
     ) -> None:
         """Record topics of the recipe while it runs. Transforms are always added.
+        A component that runs as an action server also gets the feedback and status
+        of its action recorded.
 
         The recording is held in memory for a short time. Only triggered episodes are kept
         in the MCAP format in ``~/emos/recordings``. The actions `start_recording`,
@@ -2230,12 +2232,25 @@ class Launcher:
             else:
                 recorded[STATE].append(name)
 
+        # Add actions to the first recorder (small feedback and status)
+        actions = {
+            STATE: [
+                self._resolved_topic_name(component.main_action_name)
+                for component in self._recorded_components
+                if component.run_type == ComponentRunType.ACTION_SERVER
+                and component.main_action_name
+            ],
+            SENSORS: [],
+        }
+
         self._recording = Recording(*self._recording_limits)
         for recorder, names in recorded.items():
             if names:
-                logger.info(f"Recording {', '.join(names)}")
+                logger.info(f"Recording {', '.join(names + actions[recorder])}")
                 self._launch_group.append(
-                    self._recording.recorder(recorder, names, sent_once[recorder])
+                    self._recording.recorder(
+                        recorder, names, sent_once[recorder], actions[recorder]
+                    )
                 )
 
     def _setup_external_processors(self, component: BaseComponent) -> None:
