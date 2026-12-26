@@ -30,9 +30,17 @@ from ros_sugar.actions import save_recording, start_recording, stop_recording
 from ros_sugar.config import ComponentRunType, QoSConfig
 from ros_sugar.core import BaseComponent, Monitor
 from ros_sugar.core import component as component_module
-from ros_sugar.io import Topic
+from ros_sugar.io import Topic, supported_types
 from ros_sugar.launch import recording
 from ros_sugar.launch.recording import Recording, carries_raw_bytes
+from ros_sugar.robot import (
+    Feedback,
+    PluginMetadata,
+    RobotCommand,
+    RobotPlugin,
+    RosTopicTransport,
+    SdkCallbackTransport,
+)
 
 
 @pytest.mark.parametrize(
@@ -114,7 +122,7 @@ def test_sound_is_recorded_only_when_named(recorded):
     assert recorded(launcher)["sensors"] == ["/mic"]
 
 
-def test_topics_of_a_plugin_and_fixed_inputs_are_left_out(recorded):
+def test_topics_of_an_absent_plugin_and_fixed_inputs_are_left_out(recorded):
     class FixedInput(Topic):
         """As in embodied-agents: read from a file, never published"""
 
@@ -129,6 +137,137 @@ def test_topics_of_a_plugin_and_fixed_inputs_are_left_out(recorded):
         topics=[Topic(name="lidar", msg_type="PointCloud2", use_plugin=True)],
     )
     assert recorded(launcher) == {"state": ["/tf", "/tf_static"]}
+
+
+class _RecordedRobot(RobotPlugin):
+    """A robot with entries on ROS topics and one on another transport"""
+
+    def __init__(self):
+        self.metadata = PluginMetadata(name="RecordedRobot", vendor="test")
+        lidar = RosTopicTransport(
+            "lidar",
+            topic_name="recorded_robot/points",
+            msg_type=supported_types.PointCloud2,
+        )
+        imu = RosTopicTransport(
+            "imu", topic_name="/recorded_robot_imu", msg_type=supported_types.Imu
+        )
+        states = RosTopicTransport(
+            "states",
+            topic_name="recorded_robot/joint_states",
+            msg_type=supported_types.JointState,
+        )
+        commands = RosTopicTransport(
+            "commands",
+            topic_name="recorded_robot/joint_cmd",
+            msg_type=supported_types.JointState,
+        )
+        sdk = SdkCallbackTransport("sdk")
+        self.transports = {
+            "lidar": lidar,
+            "imu": imu,
+            "states": states,
+            "commands": commands,
+            "sdk": sdk,
+        }
+        self.feedbacks = {
+            "lidar": Feedback(
+                key="lidar", msg_type=supported_types.PointCloud2, transport=lidar
+            ),
+            "imu": Feedback(key="imu", msg_type=supported_types.Imu, transport=imu),
+            "joint_states": Feedback(
+                key="joint_states",
+                msg_type=supported_types.JointState,
+                transport=states,
+            ),
+            "odometry": Feedback(
+                key="odometry", msg_type=supported_types.Odometry, transport=sdk
+            ),
+        }
+        self.commands = {
+            "joint_cmd": RobotCommand(
+                key="joint_cmd",
+                msg_type=supported_types.JointState,
+                transport=commands,
+                encoder=lambda output: output,
+            )
+        }
+
+
+def test_plugin_topics_on_ros_are_recorded(recorded):
+    component = BaseComponent(
+        component_name="recorded_reader",
+        inputs=[
+            Topic(name="lidar", msg_type="PointCloud2", use_plugin=True),
+            Topic(name="imu", msg_type="Imu", use_plugin=True),
+            Topic(name="joint_states", msg_type="JointState", use_plugin=True),
+        ],
+        # Found by its type among the commands
+        outputs=[Topic(name="command", msg_type="JointState", use_plugin=True)],
+    )
+    launcher = Launcher(namespace="robot", robot_plugin=_RecordedRobot())
+    launcher.add_pkg([component])
+    launcher.enable_recording(components=[component])
+    assert recorded(launcher) == {
+        "state": [
+            "/tf",
+            "/tf_static",
+            "/recorded_robot_imu",
+            "/robot/recorded_robot/joint_states",
+            "/robot/recorded_robot/joint_cmd",
+        ],
+        "sensors": ["/robot/recorded_robot/points"],
+    }
+
+
+def test_a_plugin_topic_read_under_two_names_is_recorded_once(recorded):
+    first = BaseComponent(
+        component_name="recorded_first_reader",
+        inputs=[Topic(name="lidar", msg_type="PointCloud2", use_plugin=True)],
+    )
+    second = BaseComponent(
+        component_name="recorded_second_reader",
+        inputs=[Topic(name="cloud", msg_type="PointCloud2", use_plugin=True)],
+    )
+    launcher = Launcher(robot_plugin=_RecordedRobot())
+    launcher.add_pkg([first, second])
+    launcher.enable_recording(components=[first, second])
+    assert recorded(launcher)["sensors"] == ["/recorded_robot/points"]
+
+
+def test_a_named_plugin_topic_of_a_publisher_is_recorded_as_a_command(recorded):
+    command = Topic(name="command", msg_type="JointState", use_plugin=True)
+    component = BaseComponent(component_name="recorded_mover", outputs=[command])
+    launcher = Launcher(robot_plugin=_RecordedRobot())
+    launcher.add_pkg([component])
+    launcher.enable_recording(topics=[command])
+    assert recorded(launcher)["state"][2:] == ["/recorded_robot/joint_cmd"]
+
+
+def test_a_plugin_topic_without_an_entry_is_left_out_with_a_warning(recorded, capfd):
+    launcher = Launcher(robot_plugin=_RecordedRobot())
+    launcher.enable_recording(
+        topics=[
+            # Named as an entry of another type
+            Topic(name="lidar", msg_type="Imu", use_plugin=True),
+            Topic(name="sonar", msg_type="Range", use_plugin=True),
+            Topic(name="thermal", msg_type="Image", use_plugin="absent_camera"),
+        ]
+    )
+    assert recorded(launcher) == {"state": ["/tf", "/tf_static"]}
+    warnings = capfd.readouterr().out
+    assert "Not recording 'lidar': Plugin 'RecordedRobot' feedback" in warnings
+    assert "Not recording 'sonar': plugin 'RecordedRobot' has no entry" in warnings
+    assert "Not recording 'thermal': the plugin it uses is not attached" in warnings
+
+
+def test_a_plugin_topic_that_is_not_on_ros_is_an_error(recorded):
+    launcher = Launcher(robot_plugin=_RecordedRobot())
+    launcher.enable_recording(
+        topics=[Topic(name="odometry", msg_type="Odometry", use_plugin=True)]
+    )
+    with pytest.raises(AttributeError, match="topic_name"):
+        recorded(launcher)
 
 
 def test_a_latched_topic_is_recorded_as_sent_once(recorded):

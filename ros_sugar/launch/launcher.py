@@ -2223,10 +2223,48 @@ class Launcher:
         recorded = {STATE: ["/tf", TF_STATIC], SENSORS: []}
         # Topics that are sent once go to the first recorder, whose files are small
         sent_once = {STATE: [TF_STATIC], SENSORS: []}
+        # for sorting plugin topics get names of the topics that the components publish
+        published = {
+            topic.name
+            for component in self._components
+            for topic in getattr(component, "out_topics", None) or []
+        }
         for name, topic in topics.items():
             if topic.use_plugin:
-                continue
+                # get the plugin entry that serves the topic
+                plugin = self._plugin_for_topic(topic)
+                if plugin is None:
+                    logger.warning(
+                        f"Not recording '{name}': the plugin it uses is not attached."
+                    )
+                    continue
+                resolve = (
+                    plugin.resolve_command
+                    if name in published
+                    else plugin.resolve_feedback
+                )
+                try:
+                    entry = resolve(name, topic.msg_type.__name__)
+                except (TypeError, AmbiguousPluginEntryError) as e:
+                    logger.warning(f"Not recording '{name}': {e}")
+                    continue
+                if entry is None:
+                    logger.warning(
+                        f"Not recording '{name}': plugin '{plugin.metadata.name}' "
+                        "has no entry for it."
+                    )
+                    continue
+                # record the ROS topic of the plugin
+                name = entry.transport.topic_name
+                topic = Topic(
+                    name=name,
+                    msg_type=entry.transport.msg_type,
+                    qos_profile=entry.transport.qos,
+                )
             name = self._resolved_topic_name(name)
+            # skip a topic that is recorded already
+            if name in recorded[STATE] + recorded[SENSORS]:
+                continue
             # add latched topics to state recordings
             if topic.qos_profile.durability == DurabilityPolicy.TRANSIENT_LOCAL:
                 sent_once[STATE].append(name)
