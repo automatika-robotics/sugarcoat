@@ -224,6 +224,7 @@ class Launcher:
         # for recording
         self._recorded_components: List[BaseComponent] = []
         self._recorded_topics: List[Topic] = []
+        self._recorded_actions: Dict[str, Any] = {}
         self._recording_limits: Tuple[float, float] = (0.0, 0.0)
         self._recording: Optional[Recording] = None
         # plugins
@@ -2235,16 +2236,15 @@ class Launcher:
             else:
                 recorded[STATE].append(name)
 
-        # Add actions to the first recorder (small feedback and status)
-        actions = {
-            STATE: [
-                self._resolved_topic_name(component.main_action_name)
-                for component in self._recorded_components
-                if component.run_type == ComponentRunType.ACTION_SERVER
-                and component.main_action_name
-            ],
-            SENSORS: [],
+        # Get the type of each recorded action by full name
+        self._recorded_actions = {
+            self._resolved_topic_name(component.main_action_name): component.action_type
+            for component in self._recorded_components
+            if component.run_type == ComponentRunType.ACTION_SERVER
+            and component.main_action_name
         }
+        # Add actions to the first recorder (small goals, feedback and status)
+        actions = {STATE: list(self._recorded_actions), SENSORS: []}
 
         self._recording = Recording(*self._recording_limits)
         for recorder, names in recorded.items():
@@ -2800,7 +2800,7 @@ class Launcher:
         # Setup recordings
         if self._recorded_components or self._recorded_topics:
             self._setup_recorders()
-            self.monitor_node.set_recording(self._recording)
+            self.monitor_node.set_recording(self._recording, self._recorded_actions)
 
         # Add configured components to launcher
         for component in self._components:

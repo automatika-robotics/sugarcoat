@@ -10,9 +10,11 @@ import textwrap
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import rosbag2_py
+from action_msgs.msg import GoalInfo, GoalStatus, GoalStatusArray
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.qos import DurabilityPolicy
@@ -21,11 +23,13 @@ from sensor_msgs.msg import CompressedImage, Image, JointState, LaserScan, Point
 from std_msgs.msg import ByteMultiArray, String
 from tf2_msgs.action import LookupTransform
 from tf2_msgs.msg import TFMessage
+from unique_identifier_msgs.msg import UUID
 
 from ros_sugar import Launcher
 from ros_sugar.actions import save_recording, start_recording, stop_recording
 from ros_sugar.config import ComponentRunType, QoSConfig
 from ros_sugar.core import BaseComponent, Monitor
+from ros_sugar.core import component as component_module
 from ros_sugar.io import Topic
 from ros_sugar.launch import recording
 from ros_sugar.launch.recording import Recording, carries_raw_bytes
@@ -160,12 +164,14 @@ def test_the_action_of_a_component_is_recorded(
     topics = [
         "/tf",
         "/tf_static",
+        f"{action}/goal",
         f"{action}/_action/feedback",
         f"{action}/_action/status",
     ]
     if names_the_action:
         topics.append(action)
     assert recorded(launcher) == {"state": topics}
+    assert launcher._recorded_actions == {action: LookupTransform}
     cmd = [part[0].text for part in launcher._launch_group[0].process_description.cmd]
     assert "--include-hidden-topics" in cmd
     assert ("--actions" in cmd) == names_the_action
@@ -177,8 +183,46 @@ def test_no_action_is_recorded_of_a_component_that_serves_none(recorded):
     launcher = Launcher()
     launcher.enable_recording(components=[component])
     assert recorded(launcher) == {"state": ["/tf", "/tf_static"]}
+    assert launcher._recorded_actions == {}
     cmd = [part[0].text for part in launcher._launch_group[0].process_description.cmd]
     assert "--include-hidden-topics" not in cmd
+
+
+@pytest.mark.parametrize("is_recorded", [True, False])
+def test_only_a_recorded_action_server_publishes_its_goals(monkeypatch, is_recorded):
+    class Stub:
+        def __init__(self, *args, **_):
+            self.args, self.sent = args, []
+
+        def publish(self, msg):
+            self.sent.append(msg)
+
+    arm = BaseComponent(component_name="arm", main_action_type=LookupTransform)
+    arm.run_type = ComponentRunType.ACTION_SERVER
+    arm.config._recorded = is_recorded
+    monkeypatch.setattr(component_module, "ActionServer", Stub)
+    for name in ("create_client", "create_service", "create_publisher"):
+        monkeypatch.setattr(arm, name, Stub)
+    monkeypatch.setattr(arm, "get_name", lambda: "arm")
+    monkeypatch.setattr(arm, "get_logger", lambda: SimpleNamespace(info=print))
+    arm.create_all_action_servers()
+
+    # Accept a goal
+    goal = SimpleNamespace(
+        goal_id=UUID(uuid=list(range(16))),
+        request=LookupTransform.Goal(target_frame="cup"),
+        execute=lambda: None,
+    )
+    arm._main_action_handle_accepted_callback(goal)
+
+    publisher = arm._main_goals_publisher
+    if not is_recorded:
+        assert publisher is None
+        return
+    assert publisher.args[1] == "arm/lookup_transform/goal"
+    (sent,) = publisher.sent
+    assert bytes(sent.goal_id.uuid) == bytes(range(16))
+    assert sent.goal.target_frame == "cup"
 
 
 def test_a_recorded_component_is_told_and_names_more_topics(recorded):
@@ -313,7 +357,7 @@ def test_an_episode_is_moved_to_disk_and_the_rest_deleted(running):
     played.write()
     assert played.in_memory() == []
 
-    assert played.start_episode("pick up the cup")[0]
+    assert played.start_episode({"task": "pick up the cup"})[0]
     played.write()
     assert played.episode(1)["status"] == "recording"
     assert played.episode(1)["end"] is None
@@ -357,7 +401,7 @@ def test_a_started_episode_holds_what_came_just_before_it(running):
     played = running()
     played.write()
     called = datetime.now().astimezone()
-    assert played.start_episode()[0]
+    assert played.start_episode({"task": ""})[0]
     played.write()
 
     episode = played.episode(1)
@@ -370,7 +414,7 @@ def test_a_started_episode_does_not_claim_what_was_deleted(running):
     played = running(keep_before=0.0)
     played.write()
     assert played.in_memory() == []
-    assert played.start_episode()[0]
+    assert played.start_episode({"task": ""})[0]
     played.write()
     assert datetime.fromisoformat(played.episode(1)["start"]) > created
 
@@ -378,12 +422,45 @@ def test_a_started_episode_does_not_claim_what_was_deleted(running):
 def test_one_started_episode_at_a_time(running):
     played = running()
     assert not played.stop_episode()[0]
-    assert played.start_episode()[0]
-    assert not played.start_episode()[0]
+    assert played.start_episode({"task": ""})[0]
+    assert not played.start_episode({"task": ""})[0]
     assert played.keep_episode(before=1, after=1)[0]
     assert played.stop_episode()[0]
     assert not played.stop_episode()[0]
-    assert played.start_episode()[0]
+    assert played.start_episode({"task": ""})[0]
+
+
+def test_every_goal_has_an_episode_of_its_own(running):
+    played = running()
+    played.write()
+    task = {"action": "/planner/task", "goal_id": "a1", "goal": {"task": "tidy up"}}
+    step = {"action": "/arm/move", "goal_id": "b2", "goal": {"mode": "pose"}}
+    assert played.start_episode({"task": "by the recipe"})[0]
+    assert played.start_episode(task)[0]
+    assert played.start_episode(step)[0]
+    # Not a second one for the same goal
+    assert not played.start_episode(step)[0]
+    played.write()
+    assert played.stop_episode("b2", "aborted")[0]
+    assert not played.stop_episode("b2", "aborted")[0]
+    played.write()
+    # The episode of the recipe ends without the ones of the goals
+    assert played.stop_episode()[0]
+    assert not played.stop_episode()[0]
+    assert played.stop_episode("a1", "succeeded")[0]
+    played.write()
+    played.write()
+
+    first, second, third = (played.episode(number) for number in (1, 2, 3))
+    assert first["task"] == "by the recipe" and "result" not in first
+    assert (second["action"], second["goal_id"]) == ("/planner/task", "a1")
+    assert (second["goal"], second["result"]) == ({"task": "tidy up"}, "succeeded")
+    assert (third["goal"], third["result"]) == ({"mode": "pose"}, "aborted")
+    assert first["status"] == second["status"] == third["status"] == "saved"
+    # The goal inside the other ends first, and no file is saved twice
+    assert datetime.fromisoformat(third["end"]) < datetime.fromisoformat(second["end"])
+    assert set(third["files"]) < set(second["files"])
+    assert played.on_disk() == sorted(second["files"])
 
 
 def test_what_is_sent_once_is_saved_with_every_episode(running):
@@ -393,13 +470,13 @@ def test_what_is_sent_once_is_saved_with_every_episode(running):
     camera = TFMessage(transforms=[TransformStamped(child_frame_id="camera")])
 
     # Start before the file with them is closed
-    assert played.start_episode()[0]
+    assert played.start_episode({"task": ""})[0]
     played.write(sent_once=[("/map", grid), ("/tf_static", camera)])
     assert played.stop_episode()[0]
     played.write()
     played.write()
     # Start when that file is long deleted
-    assert played.start_episode()[0]
+    assert played.start_episode({"task": ""})[0]
     played.write()
     assert played.stop_episode()[0]
     played.write()
@@ -479,7 +556,7 @@ def test_an_error_in_one_check_does_not_end_the_recording(running, monkeypatch):
         find(recorders_ended)
 
     monkeypatch.setattr(played, "_find_finished_files", fail_once)
-    assert played.start_episode("pick up the cup")[0]
+    assert played.start_episode({"task": "pick up the cup"})[0]
     played.write()
     assert played.stop_episode()[0]
     played.write()
@@ -492,7 +569,7 @@ def test_an_error_in_one_check_does_not_end_the_recording(running, monkeypatch):
 
 def test_an_error_in_the_last_check_still_frees_the_memory(running, monkeypatch):
     played = running()
-    played.start_episode("walk")
+    played.start_episode({"task": "walk"})
     played.write()
 
     def fail(recorders_ended):
@@ -506,7 +583,7 @@ def test_an_error_in_the_last_check_still_frees_the_memory(running, monkeypatch)
 
 def test_an_episode_is_cut_short_when_the_recipe_ends(running):
     played = running()
-    played.start_episode("walk")
+    played.start_episode({"task": "walk"})
     played.write()
     # The recorder was ended while writing it
     (played.directory / "state" / "state_1.mcap").write_bytes(b"unfinished")
@@ -522,7 +599,7 @@ def test_an_episode_is_cut_short_when_the_recipe_ends(running):
 
 def test_a_cut_short_episode_ends_where_its_files_end(running):
     played = running()
-    played.start_episode("walk")
+    played.start_episode({"task": "walk"})
     played.write()
     # The recipe takes long to end after the recorders
     time.sleep(0.4)
@@ -564,7 +641,7 @@ def test_files_of_an_episode_wait_for_a_disk_with_room(running, monkeypatch):
         raise OSError("No space left on device")
 
     played = running(max_memory=1e-4)
-    played.start_episode()
+    played.start_episode({"task": ""})
     monkeypatch.setattr(shutil, "copyfile", full)
     played.write(size=20_000)
     assert played.in_memory() == both(0)
@@ -603,6 +680,44 @@ def test_the_actions_run_on_the_monitor():
         run = getattr(monitor, action.monitor_method)
         # Nothing to keep when the recipe records nothing
         assert run(**action._kwargs)[0] is False
+
+
+@pytest.mark.parametrize("end_comes_first", [False, True])
+def test_the_monitor_records_an_episode_for_each_goal(running, end_comes_first):
+    played = running()
+    monitor = Monitor(components_names=[])
+    monitor.set_recording(played, {"/arm/pick": LookupTransform})
+    goal_id = UUID(uuid=list(range(16)))
+    goal = LookupTransform.Impl.SendGoalService.Request(
+        goal_id=goal_id, goal=LookupTransform.Goal(target_frame="cup")
+    )
+
+    def listed(state):
+        status = GoalStatus(goal_info=GoalInfo(goal_id=goal_id), status=state)
+        return GoalStatusArray(status_list=[status])
+
+    played.write()
+    monitor._stop_goal_recordings("/arm/pick", listed(GoalStatus.STATUS_EXECUTING))
+    if end_comes_first:
+        # The end of a goal that ends at once can come before the goal
+        monitor._stop_goal_recordings("/arm/pick", listed(GoalStatus.STATUS_ABORTED))
+        monitor._start_goal_recording("/arm/pick", goal)
+    else:
+        monitor._start_goal_recording("/arm/pick", goal)
+        played.write()
+        assert played.episode(1)["end"] is None
+        monitor._stop_goal_recordings("/arm/pick", listed(GoalStatus.STATUS_ABORTED))
+    # An ended goal stays listed with the later ones
+    monitor._stop_goal_recordings("/arm/pick", listed(GoalStatus.STATUS_ABORTED))
+    played.write()
+    played.write()
+
+    episode = played.episode(1)
+    assert episode["action"] == "/arm/pick"
+    assert episode["goal_id"] == bytes(range(16)).hex()
+    assert episode["goal"]["target_frame"] == "cup"
+    assert (episode["result"], episode["status"]) == ("aborted", "saved")
+    assert not (played.episodes_directory / "episode_2.json").exists()
 
 
 RECIPE = textwrap.dedent(
@@ -683,7 +798,7 @@ def test_a_recipe_records_an_episode_on_an_event(tmp_path):
         # Send the component a goal inside the episode
         subprocess.run(
             ["ros2", "action", "send_goal", "/mover/lookup_transform"]
-            + ["tf2_msgs/action/LookupTransform", "{}"],
+            + ["tf2_msgs/action/LookupTransform", "{target_frame: cup}"],
             stdout=subprocess.DEVNULL,
             timeout=30,
         )
@@ -715,6 +830,12 @@ def test_a_recipe_records_an_episode_on_an_event(tmp_path):
     recorded_topics = set().union(*messages.values())
     assert "/mover/lookup_transform/_action/feedback" in recorded_topics
     assert "/mover/lookup_transform/_action/status" in recorded_topics
+    # Check that the goal has an episode of its own, with what was asked
+    assert "/mover/lookup_transform/goal" in recorded_topics
+    goal = json.loads((found[0].parent / "episode_2.json").read_text())
+    assert goal["action"] == "/mover/lookup_transform"
+    assert goal["goal"]["target_frame"] == "cup"
+    assert goal["result"] == "succeeded"
     # Check that the fixed transform is saved in a file of its own
     assert messages[episode["sent_once"]] == ["/tf_static"]
     assert all("/tf_static" not in messages[name] for name in episode["files"])

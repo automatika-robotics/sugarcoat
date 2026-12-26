@@ -35,6 +35,9 @@ RECORDINGS = "~/emos/recordings"
 # Published every second by the Monitor
 TICK_TOPIC = "/recording_tick"
 
+# Topic for a recorded action server to publish the goals it accepts
+GOAL_TOPIC = "{}/goal"
+
 # Topic of the fixed transforms
 TF_STATIC = "/tf_static"
 
@@ -88,12 +91,18 @@ def recorder_process(
     :type directory: str
     :param max_file_size: Bytes after which a file ends before its duration
     :type max_file_size: int
-    :param actions: Full names of the actions to record the feedback and status of
+    :param actions: Full names of the actions to record the goals, feedback and
+        status of
     :type actions: Iterable[str]
     """
     topics, actions = list(topics), list(actions)
+    # Add topics from action servers
     for action in actions:
-        topics += [f"{action}/_action/feedback", f"{action}/_action/status"]
+        topics += [
+            GOAL_TOPIC.format(action),
+            f"{action}/_action/feedback",
+            f"{action}/_action/status",
+        ]
     # Ends with the launcher even if that is killed (not with SIGTERM)
     cmd = ["setpriv", "--pdeathsig", "KILL"]
     cmd += ["ros2", "bag", "record", "--storage", "mcap", "--log-level", "warn"]
@@ -150,7 +159,7 @@ class _Episode:
     """A stretch of the recording to keep. Times are monotonic, in seconds"""
 
     path: Path
-    about: Dict[str, str]
+    task: Dict[str, Any]
     start: float
     end: Optional[float]  # None until the episode is stopped
     start_date: str
@@ -168,7 +177,7 @@ class _Episode:
     def write(self) -> None:
         """Writes the episode file if anything changed, replacing it in one go"""
         content = {
-            **self.about,
+            **self.task,
             "start": self.start_date,
             "end": self.end_date,
             "status": self.status,
@@ -272,7 +281,8 @@ class Recording:
         :type topics: Iterable[str]
         :param sent_once: The topics among them that are sent once
         :type sent_once: Iterable[str]
-        :param actions: Full names of the actions to record the feedback and status of
+        :param actions: Full names of the actions to record the goals, feedback
+            and status of
         :type actions: Iterable[str]
         """
         self._open_since[name] = self._available_from
@@ -287,30 +297,42 @@ class Recording:
             actions,
         )
 
-    def start_episode(self, task: str = "") -> ActionReturnType:
+    def start_episode(self, task: Dict[str, Any]) -> ActionReturnType:
         """Starts an episode that lasts until `stop_episode`. It begins a little
         earlier, to hold the message that triggered it
 
-        :param task: What is done in the episode
-        :type task: str
+        :param task: What is done in the episode. For a goal of an action server,
+            its action, id and request
+        :type task: Dict[str, Any]
         """
         with self._lock:
-            if any(episode.end is None for episode in self._unsaved):
+            if self._running(task.get("goal_id")) is not None:
                 return False, "A recording episode is already running, stop it first"
             # Begin before the action, with what is still in memory
             start = max(time.monotonic() - _START_LEAD, self._available_from)
-            return self._add_episode({"task": task}, start, None)
+            return self._add_episode(task, start, None)
 
-    def stop_episode(self) -> ActionReturnType:
-        """Ends the episode begun with `start_episode`"""
+    def stop_episode(
+        self, goal_id: Optional[str] = None, result: str = ""
+    ) -> ActionReturnType:
+        """Ends the episode begun with `start_episode`
+
+        :param goal_id: Id of the goal the episode is for, when it is for one
+        :type goal_id: Optional[str]
+        :param result: How the goal ended
+        :type result: str
+        """
         with self._lock:
-            for episode in self._unsaved:
-                if episode.end is None:
-                    now = time.monotonic()
-                    episode.end_date = self._date(now)
-                    episode.end = now
-                    return True, f"Stopped recording {episode.path.stem}"
-        return False, "No recording episode is running"
+            episode = self._running(goal_id)
+            if episode is None:
+                return False, "No recording episode is running"
+            # Add the result of the goal
+            if result:
+                episode.task["result"] = result
+            now = time.monotonic()
+            episode.end_date = self._date(now)
+            episode.end = now
+            return True, f"Stopped recording {episode.path.stem}"
 
     def keep_episode(
         self, before: float, after: float, reason: str = ""
@@ -334,13 +356,20 @@ class Recording:
         with self._lock:
             return self._add_episode({"reason": reason}, start, now + after)
 
+    def _running(self, goal_id: Optional[str] = None) -> Optional[_Episode]:
+        """Returns the running episode of a goal, or the one started by the recipe"""
+        for episode in self._unsaved:
+            if episode.end is None and episode.task.get("goal_id") == goal_id:
+                return episode
+        return None
+
     def _add_episode(
-        self, about: Dict[str, str], start: float, end: Optional[float]
+        self, task: Dict[str, Any], start: float, end: Optional[float]
     ) -> ActionReturnType:
         self._episodes += 1
         episode = _Episode(
             path=self.episodes_directory / f"episode_{self._episodes}.json",
-            about=about,
+            task=task,
             start=start,
             end=end,
             start_date=self._date(start),

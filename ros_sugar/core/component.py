@@ -68,6 +68,7 @@ from ..io.supported_types import (
     from_jsonable,
 )
 from ..io.topic import Topic
+from ..launch.recording import GOAL_TOPIC
 from ..tf import TFListener, TFListenerConfig
 from ..utils import (
     ActionReturnType,
@@ -204,6 +205,8 @@ class BaseComponent(lifecycle.Node):
         # TODO: add config parameter (one goal vs goal queue)
         self._main_goal_handle = None
         self._main_goal_lock = threading.Lock()
+        # Publisher of the accepted goals, only when the component is recorded
+        self._main_goals_publisher: Optional[ROSPublisher] = None
         # Guards the event blackboard and the per topic event index, which a
         # A monitored Action can extend at runtime from a worker thread when it
         # starts watching its success condition
@@ -1075,6 +1078,13 @@ class BaseComponent(lifecycle.Node):
             self._cancel_main_action_srv_callback,
             callback_group=MutuallyExclusiveCallbackGroup(),
         )
+        # Publish the accepted goals for the recording
+        if self.config._recorded:
+            self._main_goals_publisher = self.create_publisher(
+                self.action_type.Impl.SendGoalService.Request,
+                GOAL_TOPIC.format(action_name),
+                10,
+            )
 
     def create_all_action_clients(self):
         """
@@ -1194,6 +1204,10 @@ class BaseComponent(lifecycle.Node):
             self.action_server.destroy()
             self.destroy_service(self._main_action_cancel_srv)
             self.destroy_client(self._main_action_cancel_client)
+            # Destroy goal publisher if action server was recorded
+            if self._main_goals_publisher is not None:
+                self.destroy_publisher(self._main_goals_publisher)
+                self._main_goals_publisher = None
 
     def destroy_all_action_clients(self):
         """
@@ -2323,6 +2337,13 @@ class BaseComponent(lifecycle.Node):
         with self._main_goal_lock:
             self._main_goal_handle = goal_handle
             self.get_logger().info("Goal accepted")
+            # Publish the goal with its id for the recording, when recorded
+            if self._main_goals_publisher is not None:
+                self._main_goals_publisher.publish(
+                    self.action_type.Impl.SendGoalService.Request(
+                        goal_id=goal_handle.goal_id, goal=goal_handle.request
+                    )
+                )
             self._main_goal_handle.execute()
 
     def _main_action_execute_callback(self, goal_handle):
