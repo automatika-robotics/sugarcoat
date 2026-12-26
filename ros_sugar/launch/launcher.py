@@ -633,12 +633,13 @@ class Launcher:
         max_memory: float = 1.0,
     ) -> None:
         """Record topics of the recipe while it runs. Transforms are always added.
-        A component that runs as an action server also gets the feedback and status
-        of its action recorded.
+        A component that runs as an action server also gets the goals, feedback and
+        status of its action recorded.
 
         The recording is held in memory for a short time. Only triggered episodes are kept
         in the MCAP format in ``~/emos/recordings``. The actions `start_recording`,
-        `stop_recording` and `save_recording` make them.
+        `stop_recording` and `save_recording` make them. Each goal of a recorded
+        action server is also kept as an episode.
 
         ```python
         launcher.enable_recording(components=[vision], topics=[odom])
