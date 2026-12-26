@@ -155,12 +155,14 @@ def test_the_action_of_a_component_is_recorded(
     recorded, monkeypatch, distro, names_the_action
 ):
     monkeypatch.setenv("ROS_DISTRO", distro)
-    component = BaseComponent(component_name="arm", main_action_type=LookupTransform)
+    component = BaseComponent(
+        component_name="recorded_arm", main_action_type=LookupTransform
+    )
     component.run_type = ComponentRunType.ACTION_SERVER
     launcher = Launcher(namespace="robot")
     launcher.enable_recording(components=[component])
 
-    action = "/robot/arm/lookup_transform"
+    action = "/robot/recorded_arm/lookup_transform"
     topics = [
         "/tf",
         "/tf_static",
@@ -179,7 +181,9 @@ def test_the_action_of_a_component_is_recorded(
 
 def test_no_action_is_recorded_of_a_component_that_serves_none(recorded):
     # Give the component an action type, without running it as an action server
-    component = BaseComponent(component_name="arm", main_action_type=LookupTransform)
+    component = BaseComponent(
+        component_name="recorded_arm", main_action_type=LookupTransform
+    )
     launcher = Launcher()
     launcher.enable_recording(components=[component])
     assert recorded(launcher) == {"state": ["/tf", "/tf_static"]}
@@ -197,13 +201,13 @@ def test_only_a_recorded_action_server_publishes_its_goals(monkeypatch, is_recor
         def publish(self, msg):
             self.sent.append(msg)
 
-    arm = BaseComponent(component_name="arm", main_action_type=LookupTransform)
+    arm = BaseComponent(component_name="recorded_arm", main_action_type=LookupTransform)
     arm.run_type = ComponentRunType.ACTION_SERVER
     arm.config._recorded = is_recorded
     monkeypatch.setattr(component_module, "ActionServer", Stub)
     for name in ("create_client", "create_service", "create_publisher"):
         monkeypatch.setattr(arm, name, Stub)
-    monkeypatch.setattr(arm, "get_name", lambda: "arm")
+    monkeypatch.setattr(arm, "get_name", lambda: "recorded_arm")
     monkeypatch.setattr(arm, "get_logger", lambda: SimpleNamespace(info=print))
     arm.create_all_action_servers()
 
@@ -219,7 +223,7 @@ def test_only_a_recorded_action_server_publishes_its_goals(monkeypatch, is_recor
     if not is_recorded:
         assert publisher is None
         return
-    assert publisher.args[1] == "arm/lookup_transform/goal"
+    assert publisher.args[1] == "recorded_arm/lookup_transform/goal"
     (sent,) = publisher.sent
     assert bytes(sent.goal_id.uuid) == bytes(range(16))
     assert sent.goal.target_frame == "cup"
@@ -231,7 +235,7 @@ def test_a_recorded_component_is_told_and_names_more_topics(recorded):
         def recording_topics(self):
             return [Topic(name="planner/steps", msg_type="String")]
 
-    component = Planner(component_name="planner")
+    component = Planner(component_name="recorded_planner")
     other = BaseComponent(component_name="other")
     launcher = Launcher()
     launcher.enable_recording(components=[component])

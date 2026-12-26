@@ -287,25 +287,10 @@ class BaseComponent(lifecycle.Node):
         :rtype: List[Topic]
         """
         for inp in inputs:
-            if not inp or not isinstance(inp.msg_type.callback, List):
-                continue
-            module_name = (
-                self.__module__[: self.__module__.index(".")]
-                if self.__module__.index(".") > -1
-                else self.__module__
-            )
-            # Get first callback by default
-            selected_callback = inp.msg_type.callback[0]
-            for callback in inp.msg_type.callback:
-                msg_module = (
-                    callback.__module__[: callback.__module__.index(".")]
-                    if callback.__module__.index(".") > -1
-                    else ""
+            if inp and isinstance(inp.msg_type.callback, List):
+                inp.msg_type.callback = self._pick_from_own_package(
+                    inp.msg_type.callback
                 )
-                if msg_module == module_name:
-                    selected_callback = callback
-                    break
-            inp.msg_type.callback = selected_callback
         return inputs
 
     def _reparse_outputs_converts(self, outputs: Sequence[Topic]) -> Sequence[Topic]:
@@ -317,22 +302,23 @@ class BaseComponent(lifecycle.Node):
         :rtype: List[Topic]
         """
         for out in outputs:
-            if not out or not isinstance(out.msg_type.convert, List):
-                continue
-            module_name = self.__module__
-            # Get first callback by default
-            selected_convert = out.msg_type.convert[0]
-            for conv in out.msg_type.convert:
-                msg_module = (
-                    conv.__module__[: conv.__module__.index(".")]
-                    if conv.__module__.index(".") > -1
-                    else ""
-                )
-                if msg_module == module_name:
-                    selected_convert = conv
-                    break
-            out.msg_type.convert = selected_convert
+            if out and isinstance(out.msg_type.convert, List):
+                out.msg_type.convert = self._pick_from_own_package(out.msg_type.convert)
         return outputs
+
+    def _pick_from_own_package(self, options: List) -> Any:
+        """Pick the option defined in the package of the component, or the first one
+
+        :param options: Callbacks or converters of one message type
+        :type options: List
+        :return: Selected callback or converter
+        :rtype: Any
+        """
+        package = self.__module__.split(".")[0]
+        for option in options:
+            if option.__module__.split(".")[0] == package:
+                return option
+        return options[0]
 
     def _warn_orphaned_plugin_topics(self):
         """Emit a warning for any ``use_plugin`` topic with no plugin to serve it.
