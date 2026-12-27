@@ -1020,6 +1020,15 @@ class Launcher:
                 [t for t in self._ui_output_topics or [] if isinstance(t, Topic)],
                 [t for t in self._ui_input_topics or [] if isinstance(t, Topic)],
             ))
+        # Get the names of the topics that the nodes publish
+        published = {
+            topic.name for _, out_topics in nodes_topics for topic in out_topics or []
+        }
+        # Count the other topics named for recording as read
+        nodes_topics.append((
+            [t for t in self._recorded_topics if t.name not in published],
+            None,
+        ))
 
         for in_topics, out_topics in nodes_topics:
             for topics, resolver, target in (

@@ -172,6 +172,37 @@ def test_demand_counts_what_only_the_ui_shows_and_sends():
     assert plugin.requested_commands == frozenset({"processes_cmd_vel"})
 
 
+def test_demand_counts_what_is_only_recorded():
+    """The recorders read the topics given to `enable_recording`, so a feedback
+    that is only recorded is used too."""
+    plugin = _DriverPlugin()
+    launcher = _launcher_with(plugin, [])
+    launcher.enable_recording(
+        topics=[Topic(name="scan_front", msg_type="LaserScan", use_plugin=True)]
+    )
+    launcher._resolve_plugin_demand()
+
+    assert plugin.requested_feedbacks == frozenset({"scan_front"})
+    assert plugin.requested_commands == frozenset()
+
+
+def test_demand_keeps_a_recorded_output_a_command():
+    """A topic that a component publishes is recorded as a command, so naming
+    it for recording does not ask for a feedback of the same type."""
+    plugin = _DriverPlugin()
+    plugin.commands["set_odom"] = RobotCommand(
+        key="set_odom", msg_type=Odometry, transport=plugin.transports["robot"],
+        encoder=lambda out: b"",
+    )
+    set_odom = Topic(name="set_odom", msg_type="Odometry", use_plugin=True)
+    launcher = _launcher_with(plugin, [_FakeComponent("a", out_topics=[set_odom])])
+    launcher.enable_recording(topics=[set_odom])
+    launcher._resolve_plugin_demand()
+
+    assert plugin.requested_commands == frozenset({"set_odom"})
+    assert plugin.requested_feedbacks == frozenset()
+
+
 def test_topics_not_bound_to_a_plugin_are_ignored():
     plugin = _DriverPlugin()
     comp = _FakeComponent(
