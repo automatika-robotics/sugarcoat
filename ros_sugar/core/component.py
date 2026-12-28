@@ -231,7 +231,10 @@ class BaseComponent(lifecycle.Node):
         self._external_topics: set = set()
         # Recipe topic name -> ROS topic its subscriber is created on, for
         # inputs a robot plugin serves over a ROS topic of its own
-        self._plugin_ros_topics: Dict[str, str] = {}
+        self._plugin_ros_inputs: Dict[str, str] = {}
+        # Recipe topic name -> ROS topic its publisher is created on, for
+        # outputs a robot plugin takes over a ROS topic of its own
+        self._plugin_ros_outputs: Dict[str, str] = {}
         # Feedback-bus subscription handles to release on deactivation
         self._robot_plugin_bus_handles: List = []
 
@@ -425,9 +428,9 @@ class BaseComponent(lifecycle.Node):
         ``use_plugin=False`` (the default) means the topic is internal,
         never claimed by the plugin even if a matching type exists.
 
-        ROS-topic transports re-use the native subscriber/publisher swap
-        path; non-ROS transports are bound through the feedback bus or the
-        command adapter.
+        ROS-topic transports keep the recipe's topic name and point the
+        subscriber or publisher at the plugin's topic; non-ROS transports are
+        bound through the feedback bus or the command adapter.
         """
         from ..robot.plugin import AmbiguousPluginEntryError
         from ..robot.transports.ros import RosTopicTransport
@@ -498,16 +501,7 @@ class BaseComponent(lifecycle.Node):
                 continue
             transport = command.transport
             if isinstance(transport, RosTopicTransport):
-                if topic.name != transport.topic_name:
-                    self.get_logger().info(
-                        f"Robot plugin remaps output '{topic.name}' "
-                        f"({topic.msg_type.__name__}) to '{transport.topic_name}'"
-                    )
-                error = self._replace_output_topic(
-                    topic.name, transport.topic_name, transport.msg_type
-                )
-                if error:
-                    self.get_logger().error(error)
+                self._bind_ros_command(topic, command, transport)
             else:
                 self._replace_output_by_transport(topic, command, plugin)
 
@@ -537,12 +531,48 @@ class BaseComponent(lifecycle.Node):
         new_callback = new_topic.msg_type.callback(new_topic, node_name=self.node_name)
         # Adaptation runs before the subscribers are created; this is where
         # the input's subscriber will be pointed
-        self._plugin_ros_topics[topic.name] = transport.topic_name
+        self._plugin_ros_inputs[topic.name] = transport.topic_name
         self.callbacks[topic.name] = new_callback
         self._update_inactive_input_topic(old_callback.input_topic, new_topic)
         self.get_logger().info(
             f"Input '{topic.name}' bound to robot plugin feedback "
             f"'{feedback.key}' via ROS topic '{transport.topic_name}'"
+        )
+
+    def _bind_ros_command(self, topic: Topic, command, transport) -> None:
+        """Send an output on the ROS topic a robot plugin takes it from.
+
+        The recipe's topic name stays the output's identity. Only the publisher
+        points at the plugin's topic, with the plugin's message type and QoS,
+        the way `_replace_output_by_transport` keeps the name for non-ROS
+        transports.
+
+        :param topic: The component output topic being adapted.
+        :param command: The :class:`~ros_sugar.robot.command.RobotCommand` to bind.
+        :param transport: Its `robot.transports.RosTopicTransport`.
+        """
+        publisher = self.publishers_dict[topic.name]
+        try:
+            new_topic = Topic(
+                name=topic.name,
+                msg_type=transport.msg_type,
+                qos_profile=transport.qos,
+                use_plugin=topic.use_plugin,
+            )
+        except Exception as e:
+            self.get_logger().error(
+                f"Topic '{topic.name}' could not be bound to the robot "
+                f"plugin: {e} Falling back to an ordinary ROS publisher."
+            )
+            return
+        # Point the publisher at the plugin's topic
+        self._plugin_ros_outputs[topic.name] = transport.topic_name
+        old_topic = publisher.output_topic
+        publisher.output_topic = new_topic
+        self._update_inactive_output_topic(old_topic, new_topic)
+        self.get_logger().info(
+            f"Output '{topic.name}' bound to robot plugin command "
+            f"'{command.key}' via ROS topic '{transport.topic_name}'"
         )
 
     def _attach_external_feedback(self, topic: Topic, feedback, plugin) -> None:
@@ -788,7 +818,8 @@ class BaseComponent(lifecycle.Node):
         :type callback: GenericCallback
         """
         name = callback.input_topic.name
-        topic = self._plugin_ros_topics.get(
+        # Use the plugins topics for an input bound to it
+        topic = self._plugin_ros_inputs.get(
             name, name
         )  # for topics coming from plugins
         _subscriber = self.create_subscription(
@@ -810,9 +841,12 @@ class BaseComponent(lifecycle.Node):
         Sets the publisher attribute of a component for a given Topic
         """
         qos_profile = publisher.output_topic.qos_profile.to_ros()
+        name = publisher.output_topic.name
+        # Use the plugin's topic for an output bound to it
+        topic = self._plugin_ros_outputs.get(name, name)
         return self.create_publisher(
             publisher.output_topic.ros_msg_type,
-            publisher.output_topic.name,
+            topic,
             qos_profile,
         )
 
@@ -2792,7 +2826,7 @@ class BaseComponent(lifecycle.Node):
 
         # Update callbacks dictionary. The plugin's binding was to the name
         # being retired thus remove that here as well
-        self._plugin_ros_topics.pop(normalized_topic_name, None)
+        self._plugin_ros_inputs.pop(normalized_topic_name, None)
         self.callbacks.pop(normalized_topic_name)
         self.callbacks[new_topic.name] = new_callback
 
@@ -2821,6 +2855,10 @@ class BaseComponent(lifecycle.Node):
         self, topic_name: str, new_name: str, msg_type: str
     ) -> Optional[str]:
         """Replaces a component output topic by a new topic
+
+        The explicit swap behind the ReplaceTopic service. The output's identity
+        changes, so the publishers dict is re-keyed by the new name and
+        ``out_topics`` is updated to match.
 
         :param topic_name: Old Topic name
         :type topic_name: str
@@ -2851,6 +2889,8 @@ class BaseComponent(lifecycle.Node):
         # Get old_topic *before* replacing it on the publisher
         old_topic = publisher.output_topic
         publisher.output_topic = new_topic
+        # Forget the plugin's topic of the name being retired
+        self._plugin_ros_outputs.pop(normalized_topic_name, None)
 
         # Handle Active Publisher
         # If the publisher is active, "hot-swap" it

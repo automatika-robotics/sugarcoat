@@ -21,7 +21,7 @@ from std_msgs.msg import Int32 as RosInt32
 from rclpy import qos
 from ros_sugar.config import QoSConfig
 from ros_sugar.io.topic import Topic
-from ros_sugar.supported_types import LaserScan
+from ros_sugar.supported_types import Float32, LaserScan
 from ros_sugar.robot import (
     ActionRegistry,
     EventRegistry,
@@ -3279,6 +3279,153 @@ def test_ros_topic_feedback_keeps_the_recipe_name(rclpy_context):
         assert component.callbacks["other"]._subscriber.topic_name == "/other"
     finally:
         component.destroy_node()
+
+
+class _RosLiftPlugin(RobotPlugin):
+    """A plugin taking one command over a ROS topic of its own, the way a
+    driver started by the plugin listens."""
+
+    def __init__(self):
+        from ros_sugar.robot import RosTopicTransport
+
+        self.metadata = PluginMetadata(name="RosLiftBot", vendor="test")
+        transport = RosTopicTransport(
+            "lift",
+            topic_name="arm/lift_cmd",
+            msg_type=Float32,
+            qos=QoSConfig(reliability=qos.ReliabilityPolicy.BEST_EFFORT),
+        )
+        self.transports = {"lift": transport}
+        self.commands = {
+            "lift": RobotCommand(
+                key="lift",
+                msg_type=Float32,
+                transport=transport,
+                encoder=Float32.convert,
+            )
+        }
+
+
+def _lift_listener(component) -> list:
+    """Collect what arrives on the lift plugin's ROS topic"""
+    from std_msgs.msg import Float32 as RosFloat32
+
+    received = []
+    component.create_subscription(
+        RosFloat32,
+        "arm/lift_cmd",
+        lambda msg: received.append(msg.data),
+        qos.QoSProfile(depth=10, reliability=qos.ReliabilityPolicy.BEST_EFFORT),
+    )
+    return received
+
+
+def test_ros_topic_command_keeps_the_recipe_name(rclpy_context):
+    """A plugin taking an output over a ROS topic changes where the output is
+    published, not what it is called. The publishers key, ``out_topics`` and
+    any name a component recorded stay the recipe's; the publisher alone
+    sits on the plugin's topic with the plugin's QoS, and what the component
+    publishes under the recipe's name arrives there."""
+    from ros_sugar.core.component import BaseComponent
+
+    component = BaseComponent(
+        component_name="ros_command_component",
+        outputs=[Topic(name="lift", msg_type="Float32", use_plugin=True)],
+    )
+    component.rclpy_init_node()
+    component._robot_plugin = _RosLiftPlugin()
+    try:
+        component._use_robot_plugin()
+        assert list(component.publishers_dict) == ["lift"]
+        assert component.out_topics[0].name == "lift"
+        # a ROS publisher, not the command adapter
+        assert "lift" not in component._external_topics
+
+        component.create_all_publishers()
+        publisher = component.publishers_dict["lift"]._publisher
+        assert publisher.topic_name == "/arm/lift_cmd"
+        assert publisher.qos_profile.reliability == qos.ReliabilityPolicy.BEST_EFFORT
+
+        received = _lift_listener(component)
+        _wait_for(
+            lambda: received,
+            node=component,
+            each=lambda: component.publishers_dict["lift"].publish(1.5),
+        )
+        assert received and received[0] == 1.5
+
+        # a second activation binds the same way
+        component.destroy_all_publishers()
+        component._use_robot_plugin()
+        component.create_all_publishers()
+        assert list(component.publishers_dict) == ["lift"]
+        publisher = component.publishers_dict["lift"]._publisher
+        assert publisher.topic_name == "/arm/lift_cmd"
+
+        # the explicit swap is the one thing that changes identity
+        assert component._replace_output_topic("lift", "/other", "Float32") is None
+        assert list(component.publishers_dict) == ["other"]
+        assert component.publishers_dict["other"]._publisher.topic_name == "/other"
+    finally:
+        component.destroy_node()
+
+
+def test_ros_topic_command_takes_a_recipe_processor(rclpy_context):
+    """A processor that a recipe adds under its own topic name still finds
+    the output after a plugin's ROS topic is bound to it."""
+    from ros_sugar.core.component import BaseComponent
+
+    lift = Topic(name="lift", msg_type="Float32", use_plugin=True)
+    component = BaseComponent(component_name="ros_processor_component", outputs=[lift])
+    component.add_publisher_preprocessor(lift, lambda output: output * 2)
+    component.rclpy_init_node()
+    component._robot_plugin = _RosLiftPlugin()
+    try:
+        # the order of an activation
+        component._use_robot_plugin()
+        component.create_all_publishers()
+        component._attach_external_processors()
+
+        received = _lift_listener(component)
+        _wait_for(
+            lambda: received,
+            node=component,
+            each=lambda: component.publishers_dict["lift"].publish(1.5),
+        )
+        assert received and received[0] == 3.0
+    finally:
+        component.destroy_node()
+
+
+def test_ros_topic_command_serves_a_ui_input(rclpy_context):
+    """What the browser sends under the recipe's name goes out on the plugin's
+    topic, and the subscribers counted are the ones on that topic."""
+    from ros_sugar.ui_node.ui_node import UINode, UINodeConfig
+
+    node = UINode(
+        component_name="ros_command_ui",
+        config=UINodeConfig(),
+        inputs=[Topic(name="lift", msg_type="Float32", use_plugin=True)],
+    )
+    node.add_plugin(_RosLiftPlugin())
+    node.rclpy_init_node()
+    try:
+        node._use_robot_plugin()
+        node.create_all_publishers()
+
+        received = _lift_listener(node)
+        counts = []
+        _wait_for(
+            lambda: received,
+            node=node,
+            each=lambda: counts.append(
+                node.publish_data({"topic_name": "lift", "data": 1.5})
+            ),
+        )
+        assert received and received[0] == 1.5
+        assert counts[-1] == 1
+    finally:
+        node.destroy_node()
 
 
 def test_robot_plugin_sensor_mounts_are_collected_by_the_launcher():
