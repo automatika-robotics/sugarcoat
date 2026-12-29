@@ -1,16 +1,19 @@
-"""Recording of a recipe: the ROS recorders, and the episodes kept from them"""
+"""Recording of a recipe: the recorders, and the episodes kept from them"""
 
 from __future__ import annotations
 
 import fcntl
 import json
 import os
+import queue
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
@@ -18,10 +21,15 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 import yaml
 from attrs import define, field
 from launch.actions import ExecuteProcess
+from launch_ros.substitutions import ExecutableInPackage
+from rclpy.logging import get_logger
 from rclpy.qos import ReliabilityPolicy
+from rclpy.serialization import deserialize_message, serialize_message
 from rosidl_runtime_py.utilities import get_message
+from std_msgs.msg import String
 
 from . import logger
+from ..io.utils import ros_msg_type_name
 from ..utils import ActionReturnType
 
 # Length of each file, in seconds
@@ -43,9 +51,12 @@ TF_STATIC = "/tf_static"
 
 # Recorder names. Messages carrying raw bytes go to the second one
 STATE, SENSORS = "state", "sensors"
+# Names of the recorders of what robot plugins put on their bus
+PLUGIN_STATE, PLUGIN_SENSORS = "plugin_state", "plugin_sensors"
 
-# Messages a recorder can fall behind on a topic before it loses any
-_QUEUE_SIZE = {STATE: 2000, SENSORS: 60}
+# Messages a recorder can fall behind before it loses any. A ROS recorder counts
+# them by topic
+_QUEUE_SIZE = {STATE: 2000, SENSORS: 60, PLUGIN_STATE: 2000, PLUGIN_SENSORS: 60}
 
 # Seconds between two looks at the files of the recorders
 _CHECK_PERIOD = 0.5
@@ -142,6 +153,49 @@ def recorder_process(
     return ExecuteProcess(
         cmd=cmd, name=f"{name}_recorder", output="screen", sigterm_timeout="1"
     )
+
+
+def open_writer(
+    path: str,
+    topics: Dict[str, str],
+    max_file_size: int = 0,
+    max_file_duration: int = 0,
+) -> Any:
+    """Opens a ROS writer of MCAP files, for messages that are serialized already
+
+    :param path: Directory to make for the files
+    :type path: str
+    :param topics: Types of the topics to write, by name
+    :type topics: Dict[str, str]
+    :param max_file_size: Bytes after which a new file is started, 0 for one file
+    :type max_file_size: int
+    :param max_file_duration: Seconds after which a new file is started, 0 for
+        one file
+    :type max_file_duration: int
+    :return: The writer, with the topics added
+    :rtype: rosbag2_py.SequentialWriter
+    """
+    # NOTE: Import here to keep rosbag2_py out of the component processes
+    import rosbag2_py
+
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(
+        rosbag2_py.StorageOptions(
+            uri=path,
+            storage_id="mcap",
+            max_bagfile_size=max_file_size,
+            max_bagfile_duration=max_file_duration,
+        ),
+        rosbag2_py.ConverterOptions("", ""),
+    )
+    for number, (topic, kind) in enumerate(topics.items()):
+        about = {"name": topic, "type": kind, "serialization_format": "cdr"}
+        try:
+            writer.create_topic(rosbag2_py.TopicMetadata(**about))
+        except TypeError:
+            # NOTE: A topic needs an id after Humble
+            writer.create_topic(rosbag2_py.TopicMetadata(id=number, **about))
+    return writer
 
 
 @define
@@ -295,6 +349,36 @@ class Recording:
             str(self.directory),
             self._max_memory // 8,
             actions,
+        )
+
+    def plugin_recorder(
+        self, name: str, plugins: List[Any], feedbacks: Dict[str, List[str]]
+    ) -> ExecuteProcess:
+        """Adds a recorder of feedback that robot plugins put on their bus
+
+        :param name: `PLUGIN_STATE` or `PLUGIN_SENSORS`
+        :type name: str
+        :param plugins: The plugins, attached to their bus
+        :type plugins: List[Plugin]
+        :param feedbacks: Keys of their feedbacks to record, by plugin id
+        :type feedbacks: Dict[str, List[str]]
+        """
+        self._open_since[name] = self._available_from
+        recorder = {
+            "name": name,
+            "plugins": [plugin.to_spec() for plugin in plugins],
+            "bus_endpoint": plugins[0].bus.endpoint,
+            "feedbacks": feedbacks,
+            "directory": str(self.directory),
+            # The memory limit deletes whole files so new file is at most 1/8 of it
+            "max_file_size": self._max_memory // 8,
+        }
+        # Ends with the launcher even if that is killed (not with SIGTERM)
+        cmd = ["setpriv", "--pdeathsig", "KILL"]
+        cmd += [ExecutableInPackage("plugin_recorder", "automatika_ros_sugar")]
+        cmd += [json.dumps(recorder)]
+        return ExecuteProcess(
+            cmd=cmd, name=f"{name}_recorder", output="screen", sigterm_timeout="1"
         )
 
     def start_episode(self, task: Dict[str, Any]) -> ActionReturnType:
@@ -486,7 +570,6 @@ class Recording:
         fixed transforms of all nodes are joined into one message"""
         # NOTE: Import here to keep rosbag2_py out of the component processes
         import rosbag2_py
-        from rclpy.serialization import deserialize_message, serialize_message
         from tf2_msgs.msg import TFMessage
 
         try:
@@ -531,26 +614,15 @@ class Recording:
             return ""
         if self._sent_once_file:
             return self._sent_once_file
-        # NOTE: Import here to keep rosbag2_py out of the component processes
-        import rosbag2_py
-
         # Write the file in memory with the ROS writer
         bag = self.directory / "sent_once"
         shutil.rmtree(bag, ignore_errors=True)
         try:
-            writer = rosbag2_py.SequentialWriter()
-            writer.open(
-                rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
-                rosbag2_py.ConverterOptions("", ""),
+            messages = self._sent_once_messages
+            writer = open_writer(
+                str(bag), {topic: kind for topic, (kind, _, _) in messages.items()}
             )
-            for number, topic in enumerate(self._sent_once_messages):
-                kind, data, stamp = self._sent_once_messages[topic]
-                about = {"name": topic, "type": kind, "serialization_format": "cdr"}
-                try:
-                    writer.create_topic(rosbag2_py.TopicMetadata(**about))
-                except TypeError:
-                    # NOTE: A topic needs an id after Humble
-                    writer.create_topic(rosbag2_py.TopicMetadata(id=number, **about))
+            for topic, (_, data, stamp) in messages.items():
                 writer.write(topic, data, stamp)
             writer.close()
         except RuntimeError as e:
@@ -664,3 +736,83 @@ class Recording:
                 pass
             finally:
                 os.close(lock)
+
+
+class PluginRecorder:
+    """Records feedback that robot plugins put on their bus. Runs in a process of
+    its own, and writes files as a ROS recorder does, to ``<directory>/<name>``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        plugins: List[Dict[str, Any]],
+        bus_endpoint: str,
+        feedbacks: Dict[str, List[str]],
+        directory: str,
+        max_file_size: int,
+    ) -> None:
+        """
+        :param name: `PLUGIN_STATE` or `PLUGIN_SENSORS`
+        :type name: str
+        :param plugins: Specs of the plugins
+        :type plugins: List[Dict[str, Any]]
+        :param bus_endpoint: Socket name of the bus of the plugins
+        :type bus_endpoint: str
+        :param feedbacks: Keys of the feedbacks to record, by plugin id
+        :type feedbacks: Dict[str, List[str]]
+        :param directory: Existing directory of the recording
+        :type directory: str
+        :param max_file_size: Bytes after which a file ends before its duration
+        :type max_file_size: int
+        """
+        # NOTE: Import here, as the plugins import the components, which import this
+        from ..robot.plugin import Plugin
+
+        self._logger = get_logger(f"{name}_recorder")
+        # Messages still to write, as topic, data and time
+        self._queue: queue.Queue = queue.Queue(_QUEUE_SIZE[name])
+        self._lost = 0
+        topics = {TICK_TOPIC: "std_msgs/msg/String"}
+        for spec in plugins:
+            plugin = Plugin.from_spec(spec, bus_endpoint)
+            for key in feedbacks[plugin.id]:
+                feedback = plugin.feedbacks[key]
+                # Name the topic in the files after the channel on the bus
+                topic = f"/{feedback.channel}"
+                topics[topic] = ros_msg_type_name(feedback.msg_type.get_ros_type())
+                plugin.subscribe_feedback(
+                    feedback, partial(self._take, topic), serialized=True
+                )
+        self._writer = open_writer(
+            os.path.join(directory, name), topics, max_file_size, FILE_DURATION
+        )
+
+    def _take(self, topic: str, data: bytes) -> None:
+        """Takes a serialized message from the bus, to be written"""
+        try:
+            self._queue.put_nowait((topic, data, time.time_ns()))
+        except queue.Full:
+            if not self._lost:
+                self._logger.warning(
+                    "Losing messages: they come faster than they can be written"
+                )
+            self._lost += 1
+
+    def run(self) -> None:
+        """Writes what comes from the bus, until the process is told to end"""
+        ending = threading.Event()
+        # End on both signals of the launcher
+        for number in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(number, lambda *_: ending.set())
+        tick = serialize_message(String())
+        while not ending.is_set():
+            try:
+                topic, data, stamp = self._queue.get(timeout=1.0)
+            except queue.Empty:
+                # Write a tick, as a file ends only when a message is written
+                topic, data, stamp = TICK_TOPIC, tick, time.time_ns()
+            self._writer.write(topic, data, stamp)
+        self._writer.close()
+        if self._lost:
+            self._logger.warning(f"Lost {self._lost} messages in all")

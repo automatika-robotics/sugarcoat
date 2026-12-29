@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Data recorder for robot plugins, started by the Launcher"""
+
+import json
+import sys
+
+from ros_sugar.launch.recording import PluginRecorder
+
+if __name__ == "__main__":
+    PluginRecorder(**json.loads(sys.argv[1])).run()

@@ -3184,6 +3184,59 @@ def test_socket_bus_shm_end_to_end(monkeypatch):
         manager.close()
 
 
+@pytest.mark.parametrize("socket_bus", [True, False])
+def test_feedback_can_be_subscribed_serialized(socket_bus):
+    """A recorder gets every message as bytes: one that came serialized as it is,
+    one from shared memory or from an in-process bus serialized on its side."""
+    from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import Image as ROSImage
+
+    from ros_sugar.robot.shm import PluginShmManager
+
+    bus = SocketFeedbackBus() if socket_bus else InProcessFeedbackBus()
+    manager = PluginShmManager() if socket_bus else None
+    host_plugin = _image_sensor()
+    host_plugin._set_id("cam")
+    host_plugin._bind_identity()
+    host = RobotPluginHost(host_plugin, node=None, bus=bus, owns_bus=True, shm=manager)
+    host.open()
+
+    consumer = host_plugin
+    client = None
+    if socket_bus:
+        # A second plugin on a client socket bus, as a recorder process is
+        consumer = _image_sensor()
+        consumer._set_id("cam")
+        consumer._bind_identity()
+        client = SocketFeedbackBus(bus.endpoint)
+        client.connect()
+        consumer.set_bus(client)
+
+    received = []
+    handle = consumer.subscribe_feedback(
+        consumer.feedbacks["Image"], received.append, serialized=True
+    )
+    try:
+        time.sleep(0.2)  # let the SUBSCRIBE reach the server before we publish
+        # One frame below the size for shared memory and one above it
+        frames = [_image_msg(1_000), _image_msg(40_000)]
+        for frame in frames:
+            host._dispatch_feedback(host_plugin.feedbacks["Image"], frame)
+
+        deadline = time.time() + 3.0
+        while len(received) < 2 and time.time() < deadline:
+            time.sleep(0.02)
+        assert [type(data) for data in received] == [bytes, bytes]
+        assert [deserialize_message(data, ROSImage) for data in received] == frames
+    finally:
+        handle.unsubscribe()
+        host.close()
+        if client:
+            client.close()
+        if manager:
+            manager.close()
+
+
 def test_shm_descriptor_is_tiny_on_the_wire():
     """A full 1080p frame encodes to a small descriptor: the socket carries
     ~100 bytes, not the ~6 MB frame."""

@@ -547,7 +547,10 @@ class Plugin:
         return None
 
     def subscribe_feedback(
-        self, feedback: Feedback, on_ros_msg: Callable[[Any], None]
+        self,
+        feedback: Feedback,
+        on_ros_msg: Callable[[Any], None],
+        serialized: bool = False,
     ) -> BusHandle:
         """Subscribe to a feedback stream; ``on_ros_msg`` is called with each
         decoded ROS message. Used by components for non-ROS feedback.
@@ -558,6 +561,10 @@ class Plugin:
         consumers must treat feedback messages as read-only and deep-copy
         before mutating. On a socket bus the payload is read from shared memory
         or deserialized, per consumer.
+
+        :param serialized: Call ``on_ros_msg`` with the serialized message
+            instead, as a recorder writes it. On a socket bus a message that
+            came serialized is handed over as it is.
         """
         if self._bus is None:
             raise RuntimeError(
@@ -572,13 +579,16 @@ class Plugin:
         def _on_data(payload: Any) -> None:
             if reader is None:
                 # In-process bus: payload is the live decoded message object.
-                on_ros_msg(payload)
+                on_ros_msg(serialize_message(payload) if serialized else payload)
                 return
             if payload[:1] == _FB_KIND_SHM:
                 # Multiprocessing: payload is in shared memory
                 msg = _decode_shm_feedback(feedback, reader, payload[1:])
                 if msg is not None:  # None -> frame was missed; drop it
-                    on_ros_msg(msg)
+                    on_ros_msg(serialize_message(msg) if serialized else msg)
+            elif serialized:
+                # Multiprocessing: payload is CDR-serialized, as asked for
+                on_ros_msg(payload[1:])
             else:
                 # Multiprocessing: payload is CDR-serialized
                 on_ros_msg(deserialize_message(payload[1:], ros_type))

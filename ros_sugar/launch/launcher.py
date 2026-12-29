@@ -50,7 +50,15 @@ from rclpy.lifecycle.managed_entity import ManagedEntity
 from rclpy.qos import DurabilityPolicy
 
 from . import logger
-from .recording import SENSORS, STATE, TF_STATIC, Recording, carries_raw_bytes
+from .recording import (
+    PLUGIN_SENSORS,
+    PLUGIN_STATE,
+    SENSORS,
+    STATE,
+    TF_STATIC,
+    Recording,
+    carries_raw_bytes,
+)
 from .signals import sigterm_shuts_down
 from .system_info import (
     serialize_component,
@@ -2230,6 +2238,8 @@ class Launcher:
                 topics[topic.name] = topic
 
         recorded = {STATE: ["/tf", TF_STATIC], SENSORS: []}
+        # keys of the plugin feedbacks to record from the bus, by plugin id
+        from_bus = {PLUGIN_STATE: {}, PLUGIN_SENSORS: {}}
         # Topics that are sent once go to the first recorder, whose files are small
         sent_once = {STATE: [TF_STATIC], SENSORS: []}
         # for sorting plugin topics get names of the topics that the components publish
@@ -2262,6 +2272,17 @@ class Launcher:
                         f"Not recording '{name}': plugin '{plugin.metadata.name}' "
                         "has no entry for it."
                     )
+                    continue
+                # record feedback that is not on ROS from the plugin bus
+                if name not in published and not entry.is_ros_topic:
+                    recorder = (
+                        PLUGIN_SENSORS
+                        if carries_raw_bytes(entry.msg_type.get_ros_type())
+                        else PLUGIN_STATE
+                    )
+                    keys = from_bus[recorder].setdefault(plugin.id, [])
+                    if entry.key not in keys:
+                        keys.append(entry.key)
                     continue
                 # record the ROS topic of the plugin
                 name = entry.transport.topic_name
@@ -2301,6 +2322,22 @@ class Launcher:
                 self._launch_group.append(
                     self._recording.recorder(
                         recorder, names, sent_once[recorder], actions[recorder]
+                    )
+                )
+        for recorder, feedbacks in from_bus.items():
+            if feedbacks:
+                # name the feedbacks by their channels, as the files do
+                names = [
+                    f"/{self._plugins[plugin_id].feedbacks[key].channel}"
+                    for plugin_id, keys in feedbacks.items()
+                    for key in keys
+                ]
+                logger.info(f"Recording {', '.join(names)}")
+                self._launch_group.append(
+                    self._recording.plugin_recorder(
+                        recorder,
+                        [self._plugins[plugin_id] for plugin_id in feedbacks],
+                        feedbacks,
                     )
                 )
 
@@ -2772,8 +2809,11 @@ class Launcher:
         self._check_feedback_topic_clashes(host_publishes)
 
         # A socket feedback bus is needed when any component runs as its own
-        # process; otherwise an in-process bus avoids the socket round trip.
-        use_socket_bus = bool(self._pkg_executable)
+        # process, and for the recorders of a recipe that records; otherwise an
+        # in-process bus avoids the socket round trip.
+        use_socket_bus = bool(
+            self._pkg_executable or self._recorded_components or self._recorded_topics
+        )
         bus = SocketFeedbackBus() if use_socket_bus else InProcessFeedbackBus()
         # The launcher owns the bus. One bus is shared by every attached plugin,
         # so it has to outlive any single host
