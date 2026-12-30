@@ -68,6 +68,7 @@ from .system_info import (
 from ..io import Topic
 from ..io.ipc import ExternalProcessorServer, processor_id
 from ..io.supported_types import _additional_types
+from ..io.utils import ros_msg_type_name
 from ..core.action import LogInfo
 from ..actions import publish_message
 from ..config.base_config import ComponentRunType
@@ -2239,7 +2240,9 @@ class Launcher:
 
         recorded = {STATE: ["/tf", TF_STATIC], SENSORS: []}
         # keys of the plugin feedbacks to record from the bus, by plugin id
-        from_bus = {PLUGIN_STATE: {}, PLUGIN_SENSORS: {}}
+        feedbacks = {PLUGIN_STATE: {}, PLUGIN_SENSORS: {}}
+        # ROS types of the plugin commands to record from the bus, by plugin id and key
+        commands = {PLUGIN_STATE: {}, PLUGIN_SENSORS: {}}
         # Topics that are sent once go to the first recorder, whose files are small
         sent_once = {STATE: [TF_STATIC], SENSORS: []}
         # for sorting plugin topics get names of the topics that the components publish
@@ -2273,18 +2276,27 @@ class Launcher:
                         "has no entry for it."
                     )
                     continue
-                # record feedback that is not on ROS from the plugin bus
-                if name not in published and not entry.is_ros_topic:
-                    recorder = (
-                        PLUGIN_SENSORS
-                        if carries_raw_bytes(entry.msg_type.get_ros_type())
-                        else PLUGIN_STATE
+                # record an entry that is not on ROS from the plugin bus
+                if not entry.is_ros_topic:
+                    # Get the type to record. Its the recipe's topic type for a
+                    # command, and the plugin's entry type for a feedback
+                    ros_type = (
+                        topic.ros_msg_type
+                        if name in published
+                        else entry.msg_type.get_ros_type()
                     )
-                    keys = from_bus[recorder].setdefault(plugin.id, [])
-                    if entry.key not in keys:
-                        keys.append(entry.key)
+                    recorder = (
+                        PLUGIN_SENSORS if carries_raw_bytes(ros_type) else PLUGIN_STATE
+                    )
+                    if name in published:
+                        types = commands[recorder].setdefault(plugin.id, {})
+                        types[entry.key] = ros_msg_type_name(ros_type)
+                    else:
+                        keys = feedbacks[recorder].setdefault(plugin.id, [])
+                        if entry.key not in keys:
+                            keys.append(entry.key)
                     continue
-                # record the ROS topic of the plugin
+                # record an entry of plugin that is on a ROS topic
                 name = entry.transport.topic_name
                 topic = Topic(
                     name=name,
@@ -2324,20 +2336,34 @@ class Launcher:
                         recorder, names, sent_once[recorder], actions[recorder]
                     )
                 )
-        for recorder, feedbacks in from_bus.items():
-            if feedbacks:
-                # name the feedbacks by their channels, as the files do
-                names = [
-                    f"/{self._plugins[plugin_id].feedbacks[key].channel}"
-                    for plugin_id, keys in feedbacks.items()
-                    for key in keys
-                ]
+        # tell each plugin which of its commands are recorded, for their senders
+        for plugin_id, plugin in self._plugins.items():
+            plugin._set_recorded(
+                key for types in commands.values() for key in types.get(plugin_id, {})
+            )
+        for recorder in (PLUGIN_STATE, PLUGIN_SENSORS):
+            # get the plugins that have anything for the recorder
+            plugins = [
+                plugin
+                for plugin_id, plugin in self._plugins.items()
+                if plugin_id in feedbacks[recorder] or plugin_id in commands[recorder]
+            ]
+            if plugins:
+                # name the entries by their channels, as the files do
+                names = []
+                for plugin in plugins:
+                    names += [
+                        f"/{plugin.feedbacks[key].channel}"
+                        for key in feedbacks[recorder].get(plugin.id, [])
+                    ]
+                    names += [
+                        f"/{plugin.commands[key].channel}"
+                        for key in commands[recorder].get(plugin.id, {})
+                    ]
                 logger.info(f"Recording {', '.join(names)}")
                 self._launch_group.append(
                     self._recording.plugin_recorder(
-                        recorder,
-                        [self._plugins[plugin_id] for plugin_id in feedbacks],
-                        feedbacks,
+                        recorder, plugins, feedbacks[recorder], commands[recorder]
                     )
                 )
 

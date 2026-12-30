@@ -352,9 +352,14 @@ class Recording:
         )
 
     def plugin_recorder(
-        self, name: str, plugins: List[Any], feedbacks: Dict[str, List[str]]
+        self,
+        name: str,
+        plugins: List[Any],
+        feedbacks: Dict[str, List[str]],
+        commands: Dict[str, Dict[str, str]],
     ) -> ExecuteProcess:
-        """Adds a recorder of feedback that robot plugins put on their bus
+        """Adds a recorder of the feedback and the commands that robot plugins
+        have on their bus
 
         :param name: `PLUGIN_STATE` or `PLUGIN_SENSORS`
         :type name: str
@@ -362,6 +367,8 @@ class Recording:
         :type plugins: List[Plugin]
         :param feedbacks: Keys of their feedbacks to record, by plugin id
         :type feedbacks: Dict[str, List[str]]
+        :param commands: ROS types of their commands to record, by plugin id and key
+        :type commands: Dict[str, Dict[str, str]]
         """
         self._open_since[name] = self._available_from
         recorder = {
@@ -369,6 +376,7 @@ class Recording:
             "plugins": [plugin.to_spec() for plugin in plugins],
             "bus_endpoint": plugins[0].bus.endpoint,
             "feedbacks": feedbacks,
+            "commands": commands,
             "directory": str(self.directory),
             # The memory limit deletes whole files so new file is at most 1/8 of it
             "max_file_size": self._max_memory // 8,
@@ -739,8 +747,9 @@ class Recording:
 
 
 class PluginRecorder:
-    """Records feedback that robot plugins put on their bus. Runs in a process of
-    its own, and writes files as a ROS recorder does, to ``<directory>/<name>``.
+    """Records the feedback and the commands that robot plugins have on their bus.
+    Runs in a process of its own, and writes files as a ROS recorder does, to
+    ``<directory>/<name>``.
     """
 
     def __init__(
@@ -749,6 +758,7 @@ class PluginRecorder:
         plugins: List[Dict[str, Any]],
         bus_endpoint: str,
         feedbacks: Dict[str, List[str]],
+        commands: Dict[str, Dict[str, str]],
         directory: str,
         max_file_size: int,
     ) -> None:
@@ -761,22 +771,29 @@ class PluginRecorder:
         :type bus_endpoint: str
         :param feedbacks: Keys of the feedbacks to record, by plugin id
         :type feedbacks: Dict[str, List[str]]
+        :param commands: ROS types of the commands to record, by plugin id and key
+        :type commands: Dict[str, Dict[str, str]]
         :param directory: Existing directory of the recording
         :type directory: str
         :param max_file_size: Bytes after which a file ends before its duration
         :type max_file_size: int
         """
         # NOTE: Import here, as the plugins import the components, which import this
+        from ..robot.bus import SocketFeedbackBus
         from ..robot.plugin import Plugin
 
         self._logger = get_logger(f"{name}_recorder")
         # Messages still to write, as topic, data and time
         self._queue: queue.Queue = queue.Queue(_QUEUE_SIZE[name])
         self._lost = 0
+        # Connect to the plugin bus as a best effort client that is never waited for
+        bus = SocketFeedbackBus(bus_endpoint, best_effort=True)
+        bus.connect()
         topics = {TICK_TOPIC: "std_msgs/msg/String"}
         for spec in plugins:
-            plugin = Plugin.from_spec(spec, bus_endpoint)
-            for key in feedbacks[plugin.id]:
+            plugin = Plugin.from_spec(spec)
+            plugin.set_bus(bus)
+            for key in feedbacks.get(plugin.id, []):
                 feedback = plugin.feedbacks[key]
                 # Name the topic in the files after the channel on the bus
                 topic = f"/{feedback.channel}"
@@ -784,6 +801,12 @@ class PluginRecorder:
                 plugin.subscribe_feedback(
                     feedback, partial(self._take, topic), serialized=True
                 )
+            for key, ros_type in commands.get(plugin.id, {}).items():
+                command = plugin.commands[key]
+                # Name the topic after the channel of the command
+                topic = f"/{command.channel}"
+                topics[topic] = ros_type
+                bus.subscribe(command.recording_channel, partial(self._take, topic))
         self._writer = open_writer(
             os.path.join(directory, name), topics, max_file_size, FILE_DURATION
         )
@@ -806,13 +829,17 @@ class PluginRecorder:
         for number in (signal.SIGINT, signal.SIGTERM):
             signal.signal(number, lambda *_: ending.set())
         tick = serialize_message(String())
+        written = time.monotonic()
         while not ending.is_set():
             try:
-                topic, data, stamp = self._queue.get(timeout=1.0)
+                topic, data, stamp = self._queue.get(timeout=0.1)
             except queue.Empty:
+                if time.monotonic() - written < 1.0:
+                    continue
                 # Write a tick, as a file ends only when a message is written
                 topic, data, stamp = TICK_TOPIC, tick, time.time_ns()
             self._writer.write(topic, data, stamp)
+            written = time.monotonic()
         self._writer.close()
         if self._lost:
             self._logger.warning(f"Lost {self._lost} messages in all")

@@ -218,6 +218,9 @@ class Plugin:
         # launcher at bringup; empty everywhere else. See ``requested_feedbacks``.
         self._requested_feedbacks: FrozenSet[str] = frozenset()
         self._requested_commands: FrozenSet[str] = frozenset()
+        # Keys of the commands the recipe records from the bus. Set by the
+        # launcher and carried to the component processes by the spec.
+        self._recorded_commands: FrozenSet[str] = frozenset()
         self._cpus: Optional[List[int]] = None
 
     @property
@@ -307,6 +310,7 @@ class Plugin:
             "kwargs": kwargs,
             "id": self._id,
             "frame_id": getattr(self, "_frame_id", ""),
+            "recorded_commands": sorted(self._recorded_commands),
         }
 
     @staticmethod
@@ -335,6 +339,7 @@ class Plugin:
             plugin._set_id(plugin_id)
         if isinstance(plugin, SensorPlugin) and (frame_id := spec.get("frame_id")):
             plugin._set_frame_id(frame_id)
+        plugin._set_recorded(spec.get("recorded_commands", ()))
         plugin._bind_identity()
         if bus_endpoint is not None:
             bus = SocketFeedbackBus(bus_endpoint)
@@ -392,6 +397,20 @@ class Plugin:
         """Record what the recipe asked for. Called by the launcher only."""
         self._requested_feedbacks = frozenset(feedbacks)
         self._requested_commands = frozenset(commands)
+
+    @property
+    def recorded_commands(self) -> FrozenSet[str]:
+        """Keys of the commands this recipe records from the bus.
+
+        A component that sends one of them also puts it on the bus as a ROS
+        message, on the command's ``recording_channel``.
+        """
+        return self._recorded_commands
+
+    def _set_recorded(self, commands: Iterable[str]) -> None:
+        """Set the commands the recipe records. Called by the launcher, and for
+        a plugin rebuilt from its spec."""
+        self._recorded_commands = frozenset(commands)
 
     # external processes
     def required_processes(self) -> List[ProcessSpec]:

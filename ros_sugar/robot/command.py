@@ -52,13 +52,26 @@ class RobotCommand(BaseAttrs):
     encoder: Callable[[Any], Any] = field()
     msg_type: Optional[Type[SupportedType]] = field(default=None)
     description: str = field(default="")
-    #: Id of the owning plugin, stamped by ``Plugin._bind_identity``.
+    # Id of the owning plugin, stamped by ``Plugin._bind_identity``.
     owner_id: str = field(default="", init=False, repr=False)
 
     @property
     def channel(self) -> str:
         """Command bus channel, used when ``transport.route_via_host`` is set."""
         return _command_channel(self.key, self.owner_id)
+
+    @property
+    def recording_channel(self) -> str:
+        """Bus channel a recorded command goes on as a serialized ROS message."""
+        return f"recording/{self.channel}"
+
+    @property
+    def is_ros_topic(self) -> bool:
+        """Whether this command is sent on a plain ROS topic (and therefore
+        published natively rather than through the command adapter)."""
+        return hasattr(self.transport, "topic_name") and hasattr(
+            self.transport, "msg_type"
+        )
 
     def spec(self) -> "CommandSpec":
         """Return the introspection spec for this command."""

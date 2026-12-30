@@ -400,6 +400,83 @@ def test_socket_feedback_bus_concurrent_client_publishes():
         server.close()
 
 
+def test_a_best_effort_client_that_stops_reading_is_not_waited_for():
+    import threading
+
+    server = SocketFeedbackBus()
+    server.start()
+    waited_for = SocketFeedbackBus(server.endpoint)
+    waited_for.connect()
+    recorder = SocketFeedbackBus(server.endpoint, best_effort=True)
+    recorder.connect()
+    try:
+        reads = threading.Event()
+        reads.set()
+        got, recorded = [], []
+        waited_for.subscribe("state", got.append)
+        # Stop reading the socket when told to
+        recorder.subscribe("state", lambda data: (reads.wait(), recorded.append(data)))
+        time.sleep(0.3)
+        server.publish("state", b"first")
+        while not recorded:
+            time.sleep(0.01)
+        reads.clear()
+        # Send far more than the socket of a client has room for
+        frames = [number.to_bytes(4, "big") * 250 for number in range(3000)]
+        start = time.monotonic()
+        for frame in frames:
+            server.publish("state", frame)
+        sending = time.monotonic() - start
+        reads.set()
+        # Send to a client that reads again
+        time.sleep(0.5)
+        server.publish("state", b"last")
+        deadline = time.monotonic() + 5.0
+        while (
+            not got or not recorded or got[-1] != b"last" or recorded[-1] != b"last"
+        ) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        reads.set()
+        recorder.close()
+        waited_for.close()
+        server.close()
+    # A wait of half a second for one frame only would take longer than this
+    assert sending < 2.0
+    assert got == [b"first", *frames, b"last"]
+    # Check that what was lost left the frames around it whole and in order
+    assert recorded[0] == b"first" and recorded[-1] == b"last"
+    kept = recorded[1:-1]
+    assert 0 < len(kept) < len(frames)
+    assert kept == [frame for frame in frames if frame in set(kept)]
+
+
+def test_a_best_effort_client_gets_a_frame_larger_than_its_socket():
+    server = SocketFeedbackBus()
+    server.start()
+    recorder = SocketFeedbackBus(server.endpoint, best_effort=True)
+    recorder.connect()
+    try:
+        recorded = []
+        recorder.subscribe("camera", recorded.append)
+        time.sleep(0.3)
+        # Send large frames and small ones right after each, as a camera and
+        # the state of a robot come
+        frames = []
+        for number in range(5):
+            frames.append(bytes([number]) * 2_000_000)
+            frames += [bytes([number, small]) for small in range(20)]
+        for frame in frames:
+            server.publish("camera", frame)
+        deadline = time.monotonic() + 10.0
+        while len(recorded) < len(frames) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        recorder.close()
+        server.close()
+    assert recorded == frames
+
+
 # ---------------------------------------------------------------------------
 # Plugin spec serialization & introspection
 # ---------------------------------------------------------------------------
@@ -704,6 +781,54 @@ def test_route_via_host_command_forwarding():
     finally:
         host.close()
         robot_cmd_sock.close()
+
+
+def test_a_recorded_command_also_goes_on_the_bus_as_a_message():
+    """A command the recipe records is sent to the robot, and put on the bus as
+    the ROS message its topic would carry, for the recorder."""
+    from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import JointState as ROSJointState
+
+    from ros_sugar.robot.adapters import RobotCommandPublisher
+
+    sent = []
+
+    class RecordedArm(RobotPlugin):
+        def __init__(self):
+            self.metadata = PluginMetadata(name="RecordedArm", vendor="test")
+            sdk = SdkCallbackTransport("sdk", send_fn=sent.append)
+            self.transports = {"sdk": sdk}
+            self.commands = {
+                "arm": RobotCommand(
+                    key="arm", transport=sdk, encoder=lambda output: output
+                )
+            }
+
+    plugin = RecordedArm()
+    bus = SocketFeedbackBus()
+    bus.start()
+    plugin.set_bus(bus)
+    command = plugin.commands["arm"]
+    recorded = []
+    bus.subscribe(command.recording_channel, recorded.append)
+    publisher = RobotCommandPublisher(
+        plugin, command, Topic(name="recorded_arm_cmd", msg_type="JointState")
+    )
+    try:
+        # A command that is not recorded only goes to the robot
+        publisher.publish([0.1, 0.2])
+        assert sent == [[0.1, 0.2]] and not recorded
+
+        plugin._set_recorded(["arm"])
+        publisher.publish([0.3, 0.4], frame_id="arm_base")
+        assert sent[1] == [0.3, 0.4]
+        (data,) = recorded
+        msg = deserialize_message(data, ROSJointState)
+        assert list(msg.position) == [0.3, 0.4]
+        # Check the header, filled as a ROS publisher fills it
+        assert msg.header.frame_id == "arm_base" and msg.header.stamp.sec > 0
+    finally:
+        bus.close()
 
 
 def test_lifecycle_hooks_fire_around_the_transports(monkeypatch):

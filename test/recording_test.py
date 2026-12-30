@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 import rosbag2_py
 from action_msgs.msg import GoalInfo, GoalStatus, GoalStatusArray
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.qos import DurabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
@@ -35,6 +35,7 @@ from ros_sugar.launch import recording
 from ros_sugar.launch.recording import PluginRecorder, Recording, carries_raw_bytes
 from ros_sugar.robot import (
     Feedback,
+    Plugin,
     PluginMetadata,
     PluginShmManager,
     RobotCommand,
@@ -44,6 +45,7 @@ from ros_sugar.robot import (
     SdkCallbackTransport,
     SocketFeedbackBus,
 )
+from ros_sugar.robot.adapters import RobotCommandPublisher
 
 
 @pytest.mark.parametrize(
@@ -81,7 +83,10 @@ def recorded(monkeypatch, tmp_path):
                 recorder = json.loads(cmd[-1])
                 assert recorder["bus_endpoint"] == "bus_of_the_test"
                 assert recorder["directory"] == str(launcher._recording.directory)
-                topics[recorder["name"]] = recorder["feedbacks"]
+                topics[recorder["name"]] = {
+                    "feedbacks": recorder["feedbacks"],
+                    "commands": recorder["commands"],
+                }
                 continue
             recorder = cmd[cmd.index("--output") + 1].rsplit("/", 1)[1]
             topics[recorder] = [
@@ -305,19 +310,51 @@ def test_plugin_feedback_that_is_not_on_ros_is_recorded_from_the_bus(recorded):
     )
     assert recorded(launcher) == {
         "state": ["/tf", "/tf_static"],
-        "plugin_state": {"recordedrobot": ["odometry"]},
-        "plugin_sensors": {"recordedrobot": ["camera"]},
+        "plugin_state": {
+            "feedbacks": {"recordedrobot": ["odometry"]},
+            "commands": {},
+        },
+        "plugin_sensors": {
+            "feedbacks": {"recordedrobot": ["camera"]},
+            "commands": {},
+        },
     }
 
 
-def test_a_plugin_command_that_is_not_on_ros_is_an_error(recorded):
+@pytest.mark.parametrize("named_by", ["component", "topic"])
+def test_a_plugin_command_that_is_not_on_ros_is_recorded_from_the_bus(
+    recorded, named_by
+):
     command = Topic(name="velocity", msg_type="Twist", use_plugin=True)
     component = BaseComponent(component_name="recorded_driver", outputs=[command])
-    launcher = Launcher(robot_plugin=_RecordedRobot())
+    plugin = _RecordedRobot()
+    launcher = Launcher(robot_plugin=plugin)
+    launcher.add_pkg([component])
+    if named_by == "component":
+        launcher.enable_recording(components=[component])
+    else:
+        launcher.enable_recording(topics=[command])
+    assert recorded(launcher) == {
+        "state": ["/tf", "/tf_static"],
+        "plugin_state": {
+            "feedbacks": {},
+            "commands": {"recordedrobot": {"velocity": "geometry_msgs/msg/Twist"}},
+        },
+    }
+    # Check that a component is told, also in a process of its own
+    assert plugin.recorded_commands == {"velocity"}
+    assert Plugin.from_spec(plugin.to_spec()).recorded_commands == {"velocity"}
+
+
+def test_a_plugin_is_told_of_no_recorded_command_on_ros(recorded):
+    command = Topic(name="command", msg_type="JointState", use_plugin=True)
+    component = BaseComponent(component_name="recorded_ros_mover", outputs=[command])
+    plugin = _RecordedRobot()
+    launcher = Launcher(robot_plugin=plugin)
     launcher.add_pkg([component])
     launcher.enable_recording(components=[component])
-    with pytest.raises(AttributeError, match="topic_name"):
-        recorded(launcher)
+    assert "plugin_state" not in recorded(launcher)
+    assert plugin.recorded_commands == frozenset()
 
 
 def test_a_latched_topic_is_recorded_as_sent_once(recorded):
@@ -941,10 +978,19 @@ def test_a_plugin_recorder_writes_what_comes_on_the_bus(tmp_path):
         "plugins": [plugin.to_spec()],
         "bus_endpoint": bus.endpoint,
         "feedbacks": {plugin.id: ["odometry", "camera"]},
+        "commands": {plugin.id: {"velocity": "geometry_msgs/msg/Twist"}},
         "directory": str(tmp_path),
         # Room for two frames
         "max_file_size": 2_500_000,
     }
+    # Send commands as a component in a process of its own does
+    plugin._set_recorded(["velocity"])
+    sender = Plugin.from_spec(plugin.to_spec(), bus.endpoint)
+    velocity = RobotCommandPublisher(
+        sender,
+        sender.commands["velocity"],
+        Topic(name="recorded_velocity", msg_type="Twist"),
+    )
     tests = Path(__file__).parent
     process = subprocess.Popen(
         [sys.executable, str(tests.parent / "scripts/plugin_recorder")]
@@ -963,6 +1009,7 @@ def test_a_plugin_recorder_writes_what_comes_on_the_bus(tmp_path):
             odometry = Odometry()
             odometry.pose.pose.position.x = float(number)
             host._dispatch_feedback(plugin.feedbacks["odometry"], odometry)
+            velocity.publish([float(number), 0.0, 0.0])
         # Send frames large enough for the shared memory
         for number in range(6):
             frame = Image(height=600, width=600, encoding="rgb8", step=1800)
@@ -975,6 +1022,7 @@ def test_a_plugin_recorder_writes_what_comes_on_the_bus(tmp_path):
         assert process.wait(30) == 0
     finally:
         process.kill()
+        sender.bus.close()
         host.close()
         bus.close()
         shared_memory.close()
@@ -998,14 +1046,24 @@ def test_a_plugin_recorder_writes_what_comes_on_the_bus(tmp_path):
     ]
     assert [frame.data[0] for frame in frames] == list(range(6))
     assert all(len(frame.data) == 1_080_000 for frame in frames)
+    speeds = [
+        deserialize_message(data, Twist).linear.x
+        for data in messages["/plugin/recordedrobot/command/velocity"]
+    ]
+    assert speeds == [float(number) for number in range(20)]
     assert messages[recording.TICK_TOPIC]
 
 
 def test_a_plugin_recorder_that_falls_behind_loses_what_comes_next(tmp_path):
-    recorder = PluginRecorder("plugin_sensors", [], "", {}, str(tmp_path), 0)
+    bus = SocketFeedbackBus()
+    bus.start()
+    recorder = PluginRecorder(
+        "plugin_sensors", [], bus.endpoint, {}, {}, str(tmp_path), 0
+    )
     for _ in range(recording._QUEUE_SIZE["plugin_sensors"] + 2):
         recorder._take("/camera", b"frame")
     recorder._writer.close()
+    bus.close()
     assert recorder._lost == 2
 
 
@@ -1142,13 +1200,14 @@ BUS_ROBOT = textwrap.dedent(
     from ros_sugar.robot import (
         Feedback,
         PluginMetadata,
+        RobotCommand,
         RobotPlugin,
         SdkCallbackTransport,
     )
 
 
     class BusRobot(RobotPlugin):
-        # A robot whose odometry and camera come from an SDK
+        # A robot whose odometry and camera come from an SDK, as its arm command goes
 
         def __init__(self):
             self.metadata = PluginMetadata(name="BusRobot", vendor="test")
@@ -1166,6 +1225,11 @@ BUS_ROBOT = textwrap.dedent(
                     msg_type=supported_types.Image,
                     transport=sdk,
                     decoder=lambda m: m if isinstance(m, Image) else None,
+                ),
+            }
+            self.commands = {
+                "arm": RobotCommand(
+                    key="arm", transport=sdk, encoder=lambda output: output
                 ),
             }
 
@@ -1200,14 +1264,17 @@ BUS_RECIPE = textwrap.dedent(
 
 
     class Reader(BaseComponent):
+        # Send the number of the step to the arm
         def _execution_step(self):
-            pass
+            self.step = getattr(self, "step", -1) + 1
+            self.publishers_dict["arm"].publish([float(self.step)])
 
 
     task = Topic(name="recording_task", msg_type="String")
     odometry = Topic(name="odometry", msg_type="Odometry", use_plugin=True)
     camera = Topic(name="camera", msg_type="Image", use_plugin=True)
-    reader = Reader(component_name="reader", inputs=[odometry])
+    arm = Topic(name="arm", msg_type="JointState", use_plugin=True)
+    reader = Reader(component_name="reader", inputs=[odometry], outputs=[arm])
     launcher = Launcher(robot_plugin=BusRobot())
     launcher.add_pkg([reader])
     launcher.enable_recording(components=[reader], topics=[camera])
@@ -1281,3 +1348,10 @@ def test_a_recipe_records_what_a_plugin_gets_from_an_sdk(tmp_path):
     assert len(positions) > 100
     assert positions == [positions[0] + number for number in range(len(positions))]
     assert len(messages["/plugin/busrobot/feedback/camera"]) > 10
+    # Check that the commands of the component are there too, with none missing
+    steps = [
+        deserialize_message(data, JointState).position[0]
+        for data in messages["/plugin/busrobot/command/arm"]
+    ]
+    assert len(steps) > 100
+    assert steps == [steps[0] + number for number in range(len(steps))]
