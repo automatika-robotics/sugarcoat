@@ -16,7 +16,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Set, Tuple
 
 import yaml
 from attrs import define, field
@@ -69,6 +69,9 @@ _START_LEAD = 1.0
 
 # An MCAP file starts and ends with these bytes
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
+
+# File a run folder holds while an episode in it is not completely on disk
+_LOCK_FILE = "recording.lock"
 
 
 def carries_raw_bytes(ros_type: type) -> bool:
@@ -263,7 +266,8 @@ class Recording:
     needs to disk, and deletes the others when they are too old for a new episode.
     Messages that are sent once are kept apart, and saved in a file of their own
     with every episode. No new episode is kept while the recordings of all recipes
-    are at their limit on disk.
+    are at their limit on disk. A recipe that is killed leaves the lock file of its
+    run folder behind, and `repair` closes its episodes.
     """
 
     def __init__(self, keep_before: float, max_memory: float, max_disk: float) -> None:
@@ -279,6 +283,14 @@ class Recording:
         self._keep_before = keep_before
         self._max_disk = int(max_disk * 1e9)  # in GBs
         self._free_memory_of_killed_recipes()
+        # Check and warn about any recordings that killed recipes left unfinished
+        killed = [run.name for run, _ in self._killed_recipes()]
+        if killed:
+            logger.warning(
+                f"Previously run recipes left recordings unfinished in {RECORDINGS}: "
+                f"{', '.join(killed)}. Repair them with 'ros2 run "
+                "automatika_ros_sugar repair_recordings'"
+            )
         # max_memory can be less than asked for (containers have 64 MB by default)
         self._max_memory = int(
             min(max_memory * 1e9, 0.8 * shutil.disk_usage(MEMORY).free)
@@ -322,6 +334,8 @@ class Recording:
         self._unsaved: List[_Episode] = []
         # Lock for _episodes and _unsaved
         self._lock = threading.Lock()
+        # Lock file of the run folder, held while an episode is not on disk
+        self._run_lock: Optional[int] = None
 
         # Whether the recordings of all recipes are at their limit on disk
         self._disk_full = False
@@ -522,6 +536,9 @@ class Recording:
             )
         shutil.rmtree(self.directory, ignore_errors=True)
         os.close(self._directory_lock)
+        # Leave the lock file of episodes that were not saved, incase repair is needed
+        if self._run_lock is not None:
+            os.close(self._run_lock)
 
     def _run(self) -> None:
         """Run in thread"""
@@ -668,6 +685,13 @@ class Recording:
         """Moves what the episodes need to disk and writes the episode files"""
         with self._lock:
             episodes = list(self._unsaved)  # create copy to run loop without lock
+        if episodes and self._run_lock is None:
+            # Take the lock file of the run, with the names of its recorders
+            lock_file = self.episodes_directory / _LOCK_FILE
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_file.write_text("\n".join(self._open_since))
+            self._run_lock = os.open(lock_file, os.O_RDONLY)
+            fcntl.flock(self._run_lock, fcntl.LOCK_EX)
         for episode in episodes:
             episode.write()
             # Add what was sent once when the files from before the episode are read
@@ -698,6 +722,12 @@ class Recording:
                 )
                 with self._lock:
                     self._unsaved.remove(episode)
+        with self._lock:
+            if self._run_lock is not None and not self._unsaved:
+                # Remove the lock file when every episode is on disk
+                (self.episodes_directory / _LOCK_FILE).unlink(missing_ok=True)
+                os.close(self._run_lock)
+                self._run_lock = None
 
     def _move_to_disk(self, file: _File) -> None:
         self._copy_to_disk(file.path, file.path.name)
@@ -709,7 +739,8 @@ class Recording:
         target = self.episodes_directory / name
         partial = target.with_suffix(".part")
         try:
-            shutil.copyfile(path, partial)
+            # Copy with the time at which the recorder closed the file
+            shutil.copy2(path, partial)
             with open(partial, "rb+") as copy:
                 os.fsync(copy.fileno())
             os.replace(partial, target)
@@ -810,6 +841,72 @@ class Recording:
                 pass
             finally:
                 os.close(lock)
+
+    @staticmethod
+    def _killed_recipes() -> Iterator[Tuple[Path, List[str]]]:
+        """Finds the run folders that killed recipes left with unfinished episodes,
+        and the names of their recorders. A folder is locked while it is handed out
+        """
+        for lock_file in Path(RECORDINGS).expanduser().glob(f"*/{_LOCK_FILE}"):
+            try:
+                lock = os.open(lock_file, os.O_RDONLY)
+            except OSError:  # removed meanwhile
+                continue
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield lock_file.parent, lock_file.read_text().split()
+            except BlockingIOError:  # of a recipe that is running
+                pass
+            finally:
+                os.close(lock)
+
+    @staticmethod
+    def repair() -> Dict[str, int]:
+        """Closes the episodes that killed recipes left as still recording. An
+        episode ends where the last finished files of all its recorders end
+
+        :return: Number of episodes closed, by run folder
+        :rtype: Dict[str, int]
+        """
+        closed = {}
+        for run, recorders in Recording._killed_recipes():
+            closed[run.name] = 0
+            for path in run.glob("episode_*.json"):
+                episode = json.loads(path.read_text())
+                if episode["status"] != "recording":
+                    continue
+                # Name only the files that are on disk
+                episode["files"] = [
+                    name for name in episode["files"] if (run / name).exists()
+                ]
+                start = datetime.fromisoformat(episode["start"]).timestamp()
+                # Get the time at which each recorder closed its last file
+                ends = [
+                    max(
+                        (
+                            os.path.getmtime(run / name)
+                            for name in episode["files"]
+                            if name.rsplit("_", 1)[0] == recorder
+                        ),
+                        default=start,
+                    )
+                    for recorder in recorders
+                ]
+                # Keep the end of an episode that was stopped before
+                if episode["end"]:
+                    ends.append(datetime.fromisoformat(episode["end"]).timestamp())
+                end = max(min(ends), start)
+                episode["end"] = datetime.fromtimestamp(end).astimezone().isoformat()
+                episode["status"] = "cut_short"
+                partial = path.with_suffix(".part")
+                partial.write_text(json.dumps(episode, indent=2, ensure_ascii=False))
+                os.replace(partial, path)
+                closed[run.name] += 1
+            # Remove what was being written and unfinished, then the lock file
+            for partial in run.glob("*.part"):
+                partial.unlink()
+            (run / _LOCK_FILE).unlink()
+        return closed
 
 
 class PluginRecorder:

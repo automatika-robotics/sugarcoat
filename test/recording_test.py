@@ -977,6 +977,178 @@ def test_memory_of_a_killed_recipe_is_freed(running, tmp_path):
     assert first.directory.exists() and second.directory.exists()
 
 
+def kill(played):
+    """Ends a recording as a killed recipe does: nothing is saved or freed"""
+    played._closing.set()
+    played._thread.join()
+    os.close(played._directory_lock)
+    if played._run_lock is not None:
+        os.close(played._run_lock)
+
+
+def closed_file(played, name, closed_at):
+    """A file that a recorder closed at the given time, as the thread finds it"""
+    recorder = name.rsplit("_", 1)[0]
+    written = played.directory / recorder / f"{name}.written"
+    written.parent.mkdir(exist_ok=True)
+    written.write_bytes(recording._MCAP_MAGIC + bytes(1000) + recording._MCAP_MAGIC)
+    os.utime(written, (closed_at, closed_at))
+    written.rename(written.with_suffix(".mcap"))
+
+
+def test_a_killed_recipe_leaves_its_episodes_for_a_repair(running, capfd):
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    played.write()
+    # The state recorder closed its last file three seconds after the other
+    now = time.time()
+    closed_file(played, "sensors_1", now + 2)
+    closed_file(played, "state_1", now + 5)
+    # An episode that was stopped before the kill, but not saved yet
+    played.keep_episode(before=0, after=1, reason="mark")
+    time.sleep(0.1)
+    assert played.on_disk() == both(0, 1)
+    stopped = played.episode(2)["end"]
+    assert played.episode(2)["status"] == "recording"
+    half = played.episodes_directory / "sensors_2.part"
+    half.write_bytes(b"half a file")
+    kill(played)
+    lock = played.episodes_directory / "recording.lock"
+    assert lock.read_text().split() == ["state", "sensors"]
+    capfd.readouterr()
+
+    # The next recipe only tells of it
+    again = running()
+    said = capfd.readouterr().out
+    assert (
+        f"unfinished in {recording.RECORDINGS}: {played.episodes_directory.name}"
+        in said
+    )
+    assert "repair_recordings" in said
+    assert not played.directory.exists()
+    assert played.episode(1)["status"] == "recording"
+    assert played.episode(1)["end"] is None
+
+    assert Recording.repair() == {played.episodes_directory.name: 2}
+    episode = played.episode(1)
+    assert episode["status"] == "cut_short"
+    assert sorted(episode["files"]) == both(0, 1)
+    # It ends where the files of both recorders end
+    end = datetime.fromisoformat(episode["end"]).timestamp()
+    assert end == pytest.approx(now + 2, abs=0.001)
+    assert episode["task"] == "walk"
+    # The stopped one keeps its end
+    marked = played.episode(2)
+    assert marked["status"] == "cut_short"
+    assert datetime.fromisoformat(marked["end"]) == datetime.fromisoformat(stopped)
+    assert not half.exists() and not lock.exists()
+
+    assert Recording.repair() == {}
+    running()
+    assert "unfinished" not in capfd.readouterr().out
+    assert again.directory.exists()
+
+
+def test_a_run_folder_has_its_lock_file_while_an_episode_is_not_on_disk(running, capfd):
+    played = running(keep_before=0.0)
+    lock = played.episodes_directory / "recording.lock"
+    played.write()
+    assert not lock.exists()
+    played.start_episode({"task": "walk"})
+    played.write()
+    assert lock.exists()
+
+    # Another recipe leaves a running one alone
+    capfd.readouterr()
+    running()
+    assert "unfinished" not in capfd.readouterr().out
+    assert Recording.repair() == {}
+    assert played.episode(1)["status"] == "recording"
+
+    played.stop_episode()
+    played.write()
+    played.write()
+    assert played.episode(1)["status"] == "saved"
+    assert not lock.exists()
+
+    # A recipe killed between two episodes leaves nothing to repair
+    kill(played)
+    running()
+    assert "unfinished" not in capfd.readouterr().out
+
+
+def test_a_repair_names_only_the_files_that_are_on_disk(running):
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    played.write()
+    played.write()
+    # A file was removed by hand before the kill
+    (played.episodes_directory / "sensors_1.mcap").unlink()
+    closed_at = os.path.getmtime(played.episodes_directory / "sensors_0.mcap")
+    kill(played)
+    running()
+
+    assert Recording.repair() == {played.episodes_directory.name: 1}
+    episode = played.episode(1)
+    assert sorted(episode["files"]) == [
+        "sensors_0.mcap",
+        "state_0.mcap",
+        "state_1.mcap",
+    ]
+    end = datetime.fromisoformat(episode["end"]).timestamp()
+    assert end == pytest.approx(closed_at, abs=0.001)
+
+
+def test_a_repair_ends_an_episode_at_its_start_without_a_file_of_each_recorder(
+    running,
+):
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    # Only one recorder got a file to disk before the kill
+    closed_file(played, "state_0", time.time())
+    time.sleep(0.1)
+    assert played.on_disk() == ["state_0.mcap"]
+    kill(played)
+    running()
+
+    assert Recording.repair() == {played.episodes_directory.name: 1}
+    episode = played.episode(1)
+    assert episode["status"] == "cut_short"
+    assert episode["files"] == ["state_0.mcap"]
+    length = datetime.fromisoformat(episode["end"]) - datetime.fromisoformat(
+        episode["start"]
+    )
+    assert abs(length) < timedelta(seconds=0.001)
+
+
+def test_the_repair_tool_closes_the_episodes_of_a_killed_recipe(
+    running, monkeypatch, tmp_path
+):
+    home = tmp_path / "home"
+    monkeypatch.setattr(recording, "RECORDINGS", str(home / "emos" / "recordings"))
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    played.write()
+    kill(played)
+    running()
+
+    tool = Path(__file__).parent.parent / "scripts" / "repair_recordings"
+    for said in (
+        f"{played.episodes_directory.name}: closed 1 recording episodes",
+        "Nothing to repair in ~/emos/recordings",
+    ):
+        done = subprocess.run(
+            [sys.executable, str(tool)],
+            env={**os.environ, "HOME": str(home)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        assert said in done.stdout
+    assert played.episode(1)["status"] == "cut_short"
+
+
 def test_the_actions_run_on_the_monitor():
     monitor = Monitor(components_names=[])
     for action in (start_recording(task="walk"), stop_recording(), save_recording()):

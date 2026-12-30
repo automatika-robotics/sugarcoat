@@ -71,6 +71,12 @@ scripts/plugin_recorder
 DESTINATION lib/${PROJECT_NAME}
 )
 
+# Repair of recordings that killed recipes left unfinished
+install(PROGRAMS
+scripts/repair_recordings
+DESTINATION lib/${PROJECT_NAME}
+)
+
 #NOTE: Remove testing for ROS build farm until required package names are merged in rosdistro
 # if(BUILD_TESTING)
 #   find_package(ament_lint_auto REQUIRED)
