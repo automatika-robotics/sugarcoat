@@ -16,7 +16,18 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Set, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import yaml
 from attrs import define, field
@@ -26,10 +37,11 @@ from rclpy.logging import get_logger
 from rclpy.qos import ReliabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
 from rosidl_runtime_py.utilities import get_message
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 
 from . import logger
-from ..io.utils import ros_msg_type_name
+from ..io.utils import JPEG_ENCODINGS, compress_image, ros_msg_type_name
 from ..utils import ActionReturnType
 
 # Length of each file, in seconds
@@ -72,6 +84,9 @@ _MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 # File a run folder holds while an episode in it is not completely on disk
 _LOCK_FILE = "recording.lock"
+
+# JPEG quality of the pictures a plugin recorder compresses
+_JPEG_QUALITY = 95
 
 
 def carries_raw_bytes(ros_type: type) -> bool:
@@ -195,13 +210,31 @@ def open_writer(
         rosbag2_py.ConverterOptions("", ""),
     )
     for number, (topic, kind) in enumerate(topics.items()):
-        about = {"name": topic, "type": kind, "serialization_format": "cdr"}
-        try:
-            writer.create_topic(rosbag2_py.TopicMetadata(**about))
-        except TypeError:
-            # NOTE: A topic needs an id after Humble
-            writer.create_topic(rosbag2_py.TopicMetadata(id=number, **about))
+        add_topic(writer, number, topic, kind)
     return writer
+
+
+def add_topic(writer: Any, number: int, topic: str, kind: str) -> None:
+    """Adds a topic to a ROS writer
+
+    :param writer: The writer
+    :type writer: rosbag2_py.SequentialWriter
+    :param number: Number of the topic, not used by another topic of the writer
+    :type number: int
+    :param topic: Name of the topic
+    :type topic: str
+    :param kind: Type of its messages
+    :type kind: str
+    """
+    # NOTE: Import here to keep rosbag2_py out of the component processes
+    import rosbag2_py
+
+    about = {"name": topic, "type": kind, "serialization_format": "cdr"}
+    try:
+        writer.create_topic(rosbag2_py.TopicMetadata(**about))
+    except TypeError:
+        # NOTE: A topic needs an id after Humble
+        writer.create_topic(rosbag2_py.TopicMetadata(id=number, **about))
 
 
 @define
@@ -992,6 +1025,8 @@ class PluginRecorder:
         # Messages still to write, as topic, data and time
         self._queue: queue.Queue = queue.Queue(_QUEUE_SIZE[name])
         self._lost = 0
+        # Whether the pictures of a topic are written as JPEG, set by its first picture
+        self._as_jpeg: Dict[str, bool] = {}
         # Connect to the plugin bus as a best effort client that is never waited for
         bus = SocketFeedbackBus(bus_endpoint, best_effort=True)
         bus.connect()
@@ -1003,9 +1038,13 @@ class PluginRecorder:
                 feedback = plugin.feedbacks[key]
                 # Name the topic in the files after the channel on the bus
                 topic = f"/{feedback.channel}"
-                topics[topic] = ros_msg_type_name(feedback.msg_type.get_ros_type())
+                ros_type = feedback.msg_type.get_ros_type()
+                # Add the topic now, unless it is of raw pictures
+                if not_picture := ros_type is not Image:
+                    topics[topic] = ros_msg_type_name(ros_type)
+                # Take raw pictures as messages and the rest as bytes
                 plugin.subscribe_feedback(
-                    feedback, partial(self._take, topic), serialized=True
+                    feedback, partial(self._take, topic), serialized=not_picture
                 )
             for key, ros_type in commands.get(plugin.id, {}).items():
                 command = plugin.commands[key]
@@ -1016,9 +1055,11 @@ class PluginRecorder:
         self._writer = open_writer(
             os.path.join(directory, name), topics, max_file_size, FILE_DURATION
         )
+        # Keep the count of the topics to number those that are added later
+        self._topic_count = len(topics)
 
-    def _take(self, topic: str, data: bytes) -> None:
-        """Takes a serialized message from the bus, to be written"""
+    def _take(self, topic: str, data: Union[bytes, Image]) -> None:
+        """Takes a serialized message or a raw picture from the bus, to be written"""
         try:
             self._queue.put_nowait((topic, data, time.time_ns()))
         except queue.Full:
@@ -1044,6 +1085,20 @@ class PluginRecorder:
                     continue
                 # Write a tick, as a file ends only when a message is written
                 topic, data, stamp = TICK_TOPIC, tick, time.time_ns()
+            if isinstance(data, Image):
+                if topic not in self._as_jpeg:
+                    # Add the topic as JPEG when JPEG can hold its first picture
+                    as_jpeg = data.encoding.lower() in JPEG_ENCODINGS
+                    add_topic(
+                        self._writer,
+                        self._topic_count + len(self._as_jpeg),
+                        topic,
+                        ros_msg_type_name(CompressedImage if as_jpeg else Image),
+                    )
+                    self._as_jpeg[topic] = as_jpeg
+                if self._as_jpeg[topic]:
+                    data = compress_image(data, _JPEG_QUALITY)
+                data = serialize_message(data)
             self._writer.write(topic, data, stamp)
             written = time.monotonic()
         self._writer.close()

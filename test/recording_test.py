@@ -7,11 +7,14 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
+import numpy as np
 import pytest
 import rosbag2_py
 from launch.actions import RegisterEventHandler
@@ -1336,10 +1339,15 @@ def test_a_plugin_recorder_writes_what_comes_on_the_bus(tmp_path):
             odometry.pose.pose.position.x = float(number)
             host._dispatch_feedback(plugin.feedbacks["odometry"], odometry)
             velocity.publish([float(number), 0.0, 0.0])
-        # Send frames large enough for the shared memory
+        # Send frames large enough for the shared memory, of noise that JPEG keeps
+        # large
+        noise = np.random.default_rng(0).integers(0, 255, (600, 600, 3), np.uint8)
         for number in range(6):
+            # Mark each frame with a corner of its own shade
+            noise[:96, :96] = 40 * number
             frame = Image(height=600, width=600, encoding="rgb8", step=1800)
-            frame.data = bytes([number]) * 1_080_000
+            frame.header.stamp.sec = number
+            frame.data = noise.tobytes()
             host._dispatch_feedback(plugin.feedbacks["camera"], frame)
             time.sleep(0.1)
         # Send nothing for long enough for a tick
@@ -1366,12 +1374,20 @@ def test_a_plugin_recorder_writes_what_comes_on_the_bus(tmp_path):
         for data in messages["/plugin/recordedrobot/feedback/odometry"]
     ]
     assert positions == [float(number) for number in range(20)]
+    # Check that the raw frames were written as JPEG
     frames = [
-        deserialize_message(data, Image)
+        deserialize_message(data, CompressedImage)
         for data in messages["/plugin/recordedrobot/feedback/camera"]
     ]
-    assert [frame.data[0] for frame in frames] == list(range(6))
-    assert all(len(frame.data) == 1_080_000 for frame in frames)
+    assert [frame.header.stamp.sec for frame in frames] == list(range(6))
+    assert {frame.format for frame in frames} == {"rgb8; jpeg compressed bgr8"}
+    pictures = [
+        cv2.imdecode(np.frombuffer(frame.data, np.uint8), cv2.IMREAD_COLOR)
+        for frame in frames
+    ]
+    corners = [picture[16:80, 16:80] for picture in pictures]
+    assert [round(corner.mean() / 40) for corner in corners] == list(range(6))
+    assert all(np.abs(corner - corner.mean()).max() <= 3 for corner in corners)
     speeds = [
         deserialize_message(data, Twist).linear.x
         for data in messages["/plugin/recordedrobot/command/velocity"]
@@ -1391,6 +1407,57 @@ def test_a_plugin_recorder_that_falls_behind_loses_what_comes_next(tmp_path):
     recorder._writer.close()
     bus.close()
     assert recorder._lost == 2
+
+
+def test_a_plugin_recorder_writes_raw_a_picture_that_jpeg_cannot_hold(tmp_path):
+    bus = SocketFeedbackBus()
+    bus.start()
+    recorder = PluginRecorder(
+        "plugin_sensors", [], bus.endpoint, {}, {}, str(tmp_path), 0
+    )
+    depth = Image(height=2, width=2, encoding="16UC1", step=4)
+    depth.data = bytes(range(8))
+    colour = Image(height=2, width=2, encoding="bgr8", step=6)
+    colour.data = bytes(12)
+    for topic, picture in (("/depth", depth), ("/colour", colour), ("/depth", depth)):
+        recorder._take(topic, picture)
+    handlers = {
+        number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)
+    }
+
+    def end():
+        # End the recorder as a signal would, once it took the pictures
+        deadline = time.monotonic() + 30
+        while not recorder._queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+    ender = threading.Thread(target=end)
+    ender.start()
+    try:
+        recorder.run()
+    finally:
+        ender.join()
+        # Put back the handlers that the recorder replaced
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+        bus.close()
+
+    (file,) = tmp_path.glob("plugin_sensors/*.mcap")
+    reader = rosbag2_py.SequentialReader()
+    reader.open(
+        rosbag2_py.StorageOptions(uri=str(file), storage_id="mcap"),
+        rosbag2_py.ConverterOptions("", ""),
+    )
+    kinds = {about.name: about.type for about in reader.get_all_topics_and_types()}
+    assert kinds["/depth"] == "sensor_msgs/msg/Image"
+    assert kinds["/colour"] == "sensor_msgs/msg/CompressedImage"
+    depths = [
+        deserialize_message(data, Image)
+        for topic, data in all_messages_in(file)
+        if topic == "/depth"
+    ]
+    assert depths == [depth, depth]
 
 
 RECIPE = textwrap.dedent(
