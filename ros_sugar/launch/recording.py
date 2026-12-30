@@ -61,6 +61,9 @@ _QUEUE_SIZE = {STATE: 2000, SENSORS: 60, PLUGIN_STATE: 2000, PLUGIN_SENSORS: 60}
 # Seconds between two looks at the files of the recorders
 _CHECK_PERIOD = 0.5
 
+# Seconds between two measurements of the recordings on disk while at their limit
+_DISK_CHECK_PERIOD = 60.0
+
 # Seconds a started episode begins before its action runs
 _START_LEAD = 1.0
 
@@ -259,18 +262,22 @@ class Recording:
     The recorders write short files to memory. A thread moves the ones an episode
     needs to disk, and deletes the others when they are too old for a new episode.
     Messages that are sent once are kept apart, and saved in a file of their own
-    with every episode.
+    with every episode. No new episode is kept while the recordings of all recipes
+    are at their limit on disk.
     """
 
-    def __init__(self, keep_before: float, max_memory: float) -> None:
+    def __init__(self, keep_before: float, max_memory: float, max_disk: float) -> None:
         """
         :param keep_before: Seconds to keep in memory for an episode that starts
             in the past
         :type keep_before: float
         :param max_memory: Most memory to use, in GB
         :type max_memory: float
+        :param max_disk: Most disk space for the recordings of all recipes, in GB
+        :type max_disk: float
         """
         self._keep_before = keep_before
+        self._max_disk = int(max_disk * 1e9)  # in GBs
         self._free_memory_of_killed_recipes()
         # max_memory can be less than asked for (containers have 64 MB by default)
         self._max_memory = int(
@@ -315,6 +322,12 @@ class Recording:
         self._unsaved: List[_Episode] = []
         # Lock for _episodes and _unsaved
         self._lock = threading.Lock()
+
+        # Whether the recordings of all recipes are at their limit on disk
+        self._disk_full = False
+        self._measure_disk()
+        self._check_disk_limit()
+
         # Thread for saving recordings
         self._closing = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -458,6 +471,12 @@ class Recording:
     def _add_episode(
         self, task: Dict[str, Any], start: float, end: Optional[float]
     ) -> ActionReturnType:
+        # Refuse an episode while the recordings are at their limit on disk
+        if self._disk_full:
+            return False, (
+                f"Not recording: {RECORDINGS} is at its limit of "
+                f"{self._max_disk / 1e9:g} GB"
+            )
         self._episodes += 1
         episode = _Episode(
             path=self.episodes_directory / f"episode_{self._episodes}.json",
@@ -529,6 +548,7 @@ class Recording:
                     episode.end = max(files_end, episode.start)
                     episode.end_date = self._date(episode.end)
                     episode.status = "cut_short"
+        self._check_disk_limit()
         try:
             self._save_episodes()
             self._disk_warning_given = False
@@ -696,6 +716,52 @@ class Recording:
         except OSError:
             partial.unlink(missing_ok=True)
             raise
+        self._disk_used += target.stat().st_size
+
+    def _measure_disk(self) -> None:
+        """Measures what the recordings of all recipes take on disk"""
+        used = 0
+        for directory, _, names in os.walk(Path(RECORDINGS).expanduser()):
+            for name in names:
+                try:
+                    used += os.lstat(os.path.join(directory, name)).st_size
+                except OSError:
+                    # Skip a file that was removed meanwhile
+                    continue
+        self._disk_used = used
+        self._disk_measured = time.monotonic()
+
+    def _check_disk_limit(self) -> None:
+        """Ends the episodes and takes no new one when the disk has no room left
+        for what the memory can hold, and takes them again when it has"""
+        now = time.monotonic()
+        # Skip while there is room, and between two measurements at the limit
+        if self._disk_full:
+            if now - self._disk_measured < _DISK_CHECK_PERIOD:
+                return
+        elif self._disk_used + self._max_memory <= self._max_disk:
+            return
+        # Measure, as space may have been freed
+        self._measure_disk()
+        full = self._disk_used + self._max_memory > self._max_disk
+        if full and not self._disk_full:
+            with self._lock:
+                self._disk_full = True
+                # End the episodes now, while what they have in memory still fits
+                for episode in self._unsaved:
+                    if episode.end is None or episode.end > now:
+                        episode.end = now
+                        episode.end_date = self._date(now)
+                        episode.status = "cut_short"
+            logger.warning(
+                f"The recordings in {RECORDINGS} take {self._disk_used / 1e9:.2f} GB. "
+                f"That leaves no room under their limit of {self._max_disk / 1e9:g} "
+                "GB for what is in memory. Nothing more is recorded until space is "
+                "freed there. See 'max_disk' in enable_recording"
+            )
+        elif self._disk_full and not full:
+            self._disk_full = False
+            logger.info(f"There is room in {RECORDINGS} again: recording goes on")
 
     def _free_memory(self) -> None:
         """Deletes files that are too old for a new episode, and the oldest ones

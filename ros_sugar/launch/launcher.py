@@ -234,7 +234,7 @@ class Launcher:
         self._recorded_components: List[BaseComponent] = []
         self._recorded_topics: List[Topic] = []
         self._recorded_actions: Dict[str, Any] = {}
-        self._recording_limits: Tuple[float, float] = (0.0, 0.0)
+        self._recording_limits: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._recording: Optional[Recording] = None
         # plugins
         self._plugins: Dict[str, Plugin] = {}
@@ -640,6 +640,7 @@ class Launcher:
         topics: Optional[List[Topic]] = None,
         keep_before: float = 30.0,
         max_memory: float = 1.0,
+        max_disk: float = 20.0,
     ) -> None:
         """Record topics of the recipe while it runs. Transforms are always added.
         A component that runs as an action server also gets the goals, feedback and
@@ -663,6 +664,10 @@ class Launcher:
         :type keep_before: float
         :param max_memory: Most memory to use for this in GB, defaults to 1
         :type max_memory: float
+        :param max_disk: Most disk space for the recordings of all recipes in GB,
+            defaults to 20. Recording stops before they go over it, until space
+            is freed
+        :type max_disk: float
         :raises ValueError: If neither components nor topics are given
         """
         if not components and not topics:
@@ -671,7 +676,7 @@ class Launcher:
             )
         self._recorded_components = list(components or [])
         self._recorded_topics = list(topics or [])
-        self._recording_limits = (keep_before, max_memory)
+        self._recording_limits = (keep_before, max_memory, max_disk)
 
     @property
     def robot(self) -> Dict[str, Any]:

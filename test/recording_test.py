@@ -66,6 +66,7 @@ def test_messages_without_raw_bytes(ros_type):
 def recorded(monkeypatch, tmp_path):
     """Sets a launcher's recorders up and returns the topics of each"""
     monkeypatch.setattr(recording, "MEMORY", str(tmp_path))
+    monkeypatch.setattr(recording, "RECORDINGS", str(tmp_path / "recordings"))
 
     def setup(launcher):
         # Attach the plugins to a bus, as their hosts do
@@ -525,8 +526,8 @@ def running(monkeypatch, tmp_path):
 
     started = []
 
-    def start(keep_before=30.0, max_memory=1.0, sent_once=()):
-        played = Played(keep_before, max_memory)
+    def start(keep_before=30.0, max_memory=1.0, max_disk=20.0, sent_once=()):
+        played = Played(keep_before, max_memory, max_disk)
         started.append(played)
         played.recorder("state", [], sent_once)
         played.recorder("sensors", [])
@@ -891,6 +892,79 @@ def test_files_of_an_episode_wait_for_a_disk_with_room(running, monkeypatch):
     assert episode["lost_files"]
     assert set(episode["lost_files"]) <= set(both(2, 3))
     assert played.on_disk() == sorted(episode["files"])
+
+
+def test_recording_stops_at_the_limit_on_disk(running, capfd):
+    # Room for 200 kB on disk, next to the 100 kB that the memory can hold
+    played = running(keep_before=0.0, max_memory=1e-4, max_disk=3e-4)
+    assert played.start_episode({"task": "walk"})[0]
+    for _ in range(8):
+        played.write(size=20_000)
+
+    # The episode ended after the fifth pair of files, with what was in memory
+    assert played.on_disk() == both(0, 1, 2, 3, 4, 5)
+    on_disk = sum(path.stat().st_size for path in played.episodes_directory.iterdir())
+    assert on_disk <= 300_000
+    episode = played.episode(1)
+    assert episode["status"] == "cut_short"
+    assert sorted(episode["files"]) == both(0, 1, 2, 3, 4, 5)
+    assert datetime.fromisoformat(episode["end"]) < datetime.now().astimezone()
+
+    # Nothing more is recorded, and it is said once
+    started, why = played.start_episode({"task": "walk on"})
+    assert not started and "limit of 0.0003 GB" in why
+    assert not played.keep_episode(before=0, after=1)[0]
+    assert not played.stop_episode()[0]
+    played.write(size=20_000)
+    assert played.on_disk() == both(0, 1, 2, 3, 4, 5)
+    assert not (played.episodes_directory / "episode_2.json").exists()
+    assert capfd.readouterr().out.count("no room under their limit of 0.0003 GB") == 1
+
+
+def test_recording_goes_on_when_space_is_freed_on_disk(running, monkeypatch, capfd):
+    monkeypatch.setattr(recording, "_DISK_CHECK_PERIOD", 0.05)
+    # Room for 800 kB on disk, next to the 200 kB that the memory can hold
+    played = running(keep_before=0.0, max_memory=2e-4, max_disk=1e-3)
+    played.start_episode({"task": "walk"})
+    for _ in range(10):
+        played.write(size=50_000)
+    assert played.on_disk() == both(*range(9))
+    assert not played.start_episode({"task": "walk on"})[0]
+
+    # Free less than the memory can hold
+    for name in both(0):
+        (played.episodes_directory / name).unlink()
+    played.write(size=50_000)
+    assert not played.start_episode({"task": "walk on"})[0]
+
+    for name in both(1, 2, 3, 4, 5):
+        (played.episodes_directory / name).unlink()
+    played.write(size=50_000)
+    assert played.start_episode({"task": "walk on"})[0]
+    played.write(size=50_000)
+    played.stop_episode()
+    played.write(size=50_000)
+    played.write(size=50_000)
+    assert played.episode(2)["status"] == "saved"
+    assert set(played.episode(2)["files"]) <= set(played.on_disk())
+    said = capfd.readouterr().out
+    assert said.count("no room under their limit") == 1
+    assert said.count("recording goes on") == 1
+
+
+def test_the_limit_on_disk_counts_the_recordings_of_all_recipes(
+    running, tmp_path, capfd
+):
+    earlier = tmp_path / "recordings" / "patrol_20261201_080000"
+    earlier.mkdir(parents=True)
+    (earlier / "sensors_0.mcap").write_bytes(bytes(150_000))
+    played = running(max_memory=1e-4, max_disk=2e-4)  # 100 kB and 200 kB
+
+    assert "no room under their limit" in capfd.readouterr().out
+    assert not played.start_episode({"task": "walk"})[0]
+    played.write()
+    assert not played.episodes_directory.exists()
+    assert (earlier / "sensors_0.mcap").exists()
 
 
 def test_memory_of_a_killed_recipe_is_freed(running, tmp_path):
