@@ -1066,7 +1066,7 @@ def test_a_killed_recipe_leaves_its_episodes_for_a_repair(running, capfd):
         f"unfinished in {recording.RECORDINGS}: {played.episodes_directory.name}"
         in said
     )
-    assert "repair_recordings" in said
+    assert "recordings repair" in said
     assert not played.directory.exists()
     assert played.episode(1)["status"] == "recording"
     assert played.episode(1)["end"] is None
@@ -1163,7 +1163,7 @@ def test_a_repair_ends_an_episode_at_its_start_without_a_file_of_each_recorder(
     assert abs(length) < timedelta(seconds=0.001)
 
 
-def test_the_repair_tool_closes_the_episodes_of_a_killed_recipe(
+def test_the_recordings_tool_closes_the_episodes_of_a_killed_recipe(
     running, monkeypatch, tmp_path
 ):
     home = tmp_path / "home"
@@ -1174,21 +1174,167 @@ def test_the_repair_tool_closes_the_episodes_of_a_killed_recipe(
     kill(played)
     running()
 
-    tool = Path(__file__).parent.parent / "scripts" / "repair_recordings"
     for said in (
         f"{played.episodes_directory.name}: closed 1 recording episodes",
         "Nothing to repair in ~/emos/recordings",
     ):
-        done = subprocess.run(
-            [sys.executable, str(tool)],
-            env={**os.environ, "HOME": str(home)},
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        done = recordings_tool(home, "repair")
         assert done.returncode == 0, done.stderr
         assert said in done.stdout
     assert played.episode(1)["status"] == "cut_short"
+
+
+def recordings_tool(home, *arguments):
+    """Runs the recordings tool with the recordings of a home folder"""
+    tool = Path(__file__).parent.parent / "scripts" / "recordings"
+    return subprocess.run(
+        [sys.executable, str(tool), *arguments],
+        env={**os.environ, "HOME": str(home)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def two_episodes(played):
+    """Two saved episodes that share files, the second with more of them"""
+    for _ in range(5):
+        played.write()
+    played.keep_episode(before=0.2, after=0.1, reason="person")
+    played.keep_episode(before=0.4, after=0.1, reason="stop")
+    played.write()
+    played.write()
+    first, second = played.episode(1), played.episode(2)
+    assert set(first["files"]) < set(second["files"])
+    return first, second
+
+
+def test_an_episode_is_removed_with_the_files_that_only_it_needs(running):
+    played = running()
+    first, _ = two_episodes(played)
+    run = played.episodes_directory
+
+    Recording.remove(run.name, 2)
+    assert not (run / "episode_2.json").exists()
+    assert played.on_disk() == sorted(first["files"])
+    assert played.episode(1) == first
+
+    # The last episode takes the folder along
+    Recording.remove(run.name, 1)
+    assert not run.exists()
+
+
+def test_an_episode_leaves_the_files_that_another_needs(running):
+    played = running()
+    _, second = two_episodes(played)
+
+    Recording.remove(played.episodes_directory.name, 1)
+    assert played.on_disk() == sorted(second["files"])
+    assert played.episode(2) == second
+
+
+def test_a_run_is_removed_whole(running):
+    played = running()
+    two_episodes(played)
+
+    Recording.remove(played.episodes_directory.name)
+    assert not played.episodes_directory.exists()
+    assert Path(recording.RECORDINGS).exists()
+
+
+def test_a_run_is_not_removed_while_an_episode_of_it_is_recorded(running):
+    played = running(keep_before=0.0)
+    played.keep_episode(before=0, after=0.05, reason="mark")
+    played.write()
+    played.write()
+    assert played.episode(1)["status"] == "saved"
+    played.start_episode({"task": "walk"})
+    played.write()
+    run = played.episodes_directory
+
+    for episode in (None, 1):
+        with pytest.raises(ValueError, match="is being recorded"):
+            Recording.remove(run.name, episode)
+    assert (run / "episode_1.json").exists()
+
+    played.stop_episode()
+    played.write()
+    played.write()
+    Recording.remove(run.name, 1)
+    assert not (run / "episode_1.json").exists()
+
+
+def test_an_unfinished_episode_of_a_killed_recipe_is_removed(running):
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    played.write()
+    kill(played)
+    running()
+
+    Recording.remove(played.episodes_directory.name, 1)
+    assert not played.episodes_directory.exists()
+
+
+def test_only_a_run_and_an_episode_that_exist_are_removed(running, tmp_path):
+    played = running()
+    two_episodes(played)
+    run = played.episodes_directory
+    other = tmp_path / "other"
+    other.mkdir()
+
+    for name in ("nothing", "../other", str(other), "", ".", f"{run.name}/.."):
+        with pytest.raises(ValueError, match="No run"):
+            Recording.remove(name)
+    (run.parent / "a_file").write_text("")
+    with pytest.raises(ValueError, match="No run"):
+        Recording.remove("a_file")
+    with pytest.raises(ValueError, match="No episode 3"):
+        Recording.remove(run.name, 3)
+    assert other.exists()
+    assert len(list(run.glob("episode_*.json"))) == 2
+
+
+def test_what_is_sent_once_is_written_again_after_its_file_is_removed(running):
+    played = running(keep_before=0.0, sent_once=["/map"])
+    grid = OccupancyGrid()
+    grid.info.width = 3
+    for number in (1, 2):
+        assert played.start_episode({"task": ""})[0]
+        played.write(sent_once=[("/map", grid)] if number == 1 else ())
+        assert played.stop_episode()[0]
+        played.write()
+        played.write()
+        assert played.episode(number)["status"] == "saved"
+        if number == 1:
+            assert played.episode(1)["sent_once"] == "sent_once_0.mcap"
+            Recording.remove(played.episodes_directory.name, 1)
+            assert not played.episodes_directory.exists()
+
+    assert played.episode(2)["sent_once"] == "sent_once_1.mcap"
+    (saved,) = played.sent_once(2)["/map"]
+    assert saved.info.width == 3
+
+
+def test_the_recordings_tool_removes_an_episode_and_a_run(
+    running, monkeypatch, tmp_path
+):
+    home = tmp_path / "home"
+    monkeypatch.setattr(recording, "RECORDINGS", str(home / "emos" / "recordings"))
+    played = running()
+    first, _ = two_episodes(played)
+    run = played.episodes_directory
+
+    done = recordings_tool(home, "rm", run.name, "2")
+    assert done.returncode == 0, done.stderr
+    assert played.on_disk() == sorted(first["files"])
+
+    done = recordings_tool(home, "rm", run.name, "2")
+    assert done.returncode == 1
+    assert f"No episode 2 in run '{run.name}'" in done.stderr
+
+    done = recordings_tool(home, "rm", run.name)
+    assert done.returncode == 0, done.stderr
+    assert not run.exists()
 
 
 def test_recording_stops_when_a_recorder_ends_by_itself(running, capfd):

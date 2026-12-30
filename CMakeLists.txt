@@ -71,9 +71,9 @@ scripts/plugin_recorder
 DESTINATION lib/${PROJECT_NAME}
 )
 
-# Repair of recordings that killed recipes left unfinished
+# Repair and removal of recordings
 install(PROGRAMS
-scripts/repair_recordings
+scripts/recordings
 DESTINATION lib/${PROJECT_NAME}
 )
 

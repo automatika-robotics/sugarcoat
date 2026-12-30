@@ -12,6 +12,7 @@ import signal
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -323,7 +324,7 @@ class Recording:
             logger.warning(
                 f"Previously run recipes left recordings unfinished in {RECORDINGS}: "
                 f"{', '.join(killed)}. Repair them with 'ros2 run "
-                "automatika_ros_sugar repair_recordings'"
+                "automatika_ros_sugar recordings repair'"
             )
         # max_memory can be less than asked for (containers have 64 MB by default)
         self._max_memory = int(
@@ -738,7 +739,11 @@ class Recording:
         has them already. Returns the name of the file"""
         if not self._sent_once_messages:
             return ""
-        if self._sent_once_file:
+        # Keep the last file while it is on disk
+        if (
+            self._sent_once_file
+            and (self.episodes_directory / self._sent_once_file).exists()
+        ):
             return self._sent_once_file
         # Write the file in memory with the ROS writer
         bag = self.directory / "sent_once"
@@ -983,6 +988,53 @@ class Recording:
                 partial.unlink()
             (run / _LOCK_FILE).unlink()
         return closed
+
+    @staticmethod
+    def remove(run: str, episode: Optional[int] = None) -> None:
+        """Removes a recording run, or one of its episodes with the files that no
+        other episode of the run needs
+
+        :param run: Name of the run folder
+        :type run: str
+        :param episode: Number of the episode, or None for the whole run
+        :type episode: Optional[int]
+        :raises ValueError: If there is no such run or episode, or an episode of
+            the run is being recorded
+        """
+        recordings = Path(RECORDINGS).expanduser()
+        folder = recordings / run
+        # Take only a folder present in the recordings
+        if folder not in recordings.glob("*") or not folder.is_dir():
+            raise ValueError(f"No run '{run}' in {RECORDINGS}")
+        lock = None
+        try:
+            # Refuse a run while one of its episodes is being recorded
+            with suppress(FileNotFoundError):
+                lock = os.open(folder / _LOCK_FILE, os.O_RDONLY)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if episode is None:
+                shutil.rmtree(folder)
+                return
+            # Get the files that each episode of the run needs
+            needs = {}
+            for path in folder.glob("episode_*.json"):
+                content = json.loads(path.read_text())
+                needs[path] = {*content["files"], content.get("sent_once")}
+            path = folder / f"episode_{episode}.json"
+            if path not in needs:
+                raise ValueError(f"No episode {episode} in run '{run}'")
+            # Remove the files that only this episode needs, then its own file
+            for name in needs.pop(path).difference(*needs.values()) - {None}:
+                (folder / Path(name).name).unlink(missing_ok=True)
+            path.unlink()
+            # Remove the folder with its last episode
+            if not needs:
+                shutil.rmtree(folder)
+        except BlockingIOError:
+            raise ValueError(f"An episode of run '{run}' is being recorded") from None
+        finally:
+            if lock is not None:
+                os.close(lock)
 
 
 class PluginRecorder:

@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Repair or remove recordings"""
+
+import argparse
+import sys
+
+from ros_sugar.launch.recording import RECORDINGS, Recording
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "repair", help="Repair the recordings that killed recipes left unfinished"
+    )
+    rm = commands.add_parser("rm", help="Remove a recording run, or one of its episodes")
+    rm.add_argument("run", help="Name of the run folder")
+    rm.add_argument("episode", nargs="?", type=int, help="Number of the episode")
+    args = parser.parse_args()
+
+    if args.command == "repair":
+        closed = Recording.repair()
+        for run, episodes in closed.items():
+            print(f"{run}: closed {episodes} recording episodes")
+        if not closed:
+            print(f"Nothing to repair in {RECORDINGS}")
+    else:
+        try:
+            Recording.remove(args.run, args.episode)
+        except ValueError as error:
+            sys.exit(str(error))
