@@ -266,8 +266,9 @@ class Recording:
     needs to disk, and deletes the others when they are too old for a new episode.
     Messages that are sent once are kept apart, and saved in a file of their own
     with every episode. No new episode is kept while the recordings of all recipes
-    are at their limit on disk. A recipe that is killed leaves the lock file of its
-    run folder behind, and `repair` closes its episodes.
+    are at their limit on disk, or after a recorder has ended by itself. A recipe
+    that is killed leaves the lock file of its run folder behind, and `repair`
+    closes its episodes.
     """
 
     def __init__(self, keep_before: float, max_memory: float, max_disk: float) -> None:
@@ -336,6 +337,8 @@ class Recording:
         self._lock = threading.Lock()
         # Lock file of the run folder, held while an episode is not on disk
         self._run_lock: Optional[int] = None
+        # Exit codes of the recorders that ended by themselves, by name
+        self._ended: Dict[str, int] = {}
 
         # Whether the recordings of all recipes are at their limit on disk
         self._disk_full = False
@@ -491,6 +494,13 @@ class Recording:
                 f"Not recording: {RECORDINGS} is at its limit of "
                 f"{self._max_disk / 1e9:g} GB"
             )
+        # Refuse an episode after a recorder has ended by itself
+        if self._ended:
+            name, exit_code = next(iter(self._ended.items()))
+            return False, (
+                f"Not recording: the recorder '{name}' ended by itself with exit "
+                f"code {exit_code}. Start the recipe again to record"
+            )
         self._episodes += 1
         episode = _Episode(
             path=self.episodes_directory / f"episode_{self._episodes}.json",
@@ -514,6 +524,18 @@ class Recording:
             .astimezone()
             .isoformat()
         )
+
+    def recorder_ended(self, name: str, exit_code: int) -> None:
+        """Stops recording for the rest of the run. Called by the launcher when a
+        recorder has ended by itself
+
+        :param name: Name of the recorder
+        :type name: str
+        :param exit_code: Exit code of its process
+        :type exit_code: int
+        """
+        with self._lock:
+            self._ended[name] = exit_code
 
     def close(self) -> None:
         """Saves what the episodes still need and frees the memory. To be called
@@ -555,16 +577,33 @@ class Recording:
 
     def _update(self, recorders_ended: bool = False) -> None:
         """Called in thread"""
+        # Get the recorders that ended by themselves, before the look at their files
+        ended = [
+            name
+            for name, open_since in self._open_since.items()
+            if name in self._ended and open_since < float("inf")
+        ]
         self._find_finished_files(recorders_ended)
         if recorders_ended:
             # Cut the episodes still recorded where the files end
             files = self._in_memory + self._on_disk
-            files_end = max((file.end for file in files), default=time.monotonic())
-            for episode in self._unsaved:
-                if episode.end is None or episode.end > files_end:
-                    episode.end = max(files_end, episode.start)
-                    episode.end_date = self._date(episode.end)
-                    episode.status = "cut_short"
+            self._cut_episodes(
+                max((file.end for file in files), default=time.monotonic())
+            )
+        for name in ended:
+            # Delete the file that the recorder did not finish
+            finished = {file.path for file in self._in_memory}
+            for path in (self.directory / name).glob("*.mcap"):
+                if path not in finished:
+                    path.unlink()
+            # Cut the episodes where its last finished file ends
+            self._cut_episodes(self._open_since[name])
+            self._open_since[name] = float("inf")
+            logger.error(
+                f"The recorder '{name}' ended by itself with exit code "
+                f"{self._ended[name]}. Nothing more is recorded in this run. Start "
+                "the recipe again to record"
+            )
         self._check_disk_limit()
         try:
             self._save_episodes()
@@ -609,6 +648,15 @@ class Recording:
                 # They were open at the last check, so the next one is newer
                 self._open_since[recorder] = self._last_check
         self._last_check = now
+
+    def _cut_episodes(self, at: float) -> None:
+        """Ends the episodes that go on after the given time, as cut short there"""
+        with self._lock:
+            for episode in self._unsaved:
+                if episode.end is None or episode.end > at:
+                    episode.end = max(at, episode.start)
+                    episode.end_date = self._date(episode.end)
+                    episode.status = "cut_short"
 
     def _keep_sent_once(self, path: Path, topics: Set[str]) -> None:
         """Keeps the newest message of each topic sent once that a file holds. The
@@ -776,14 +824,9 @@ class Recording:
         self._measure_disk()
         full = self._disk_used + self._max_memory > self._max_disk
         if full and not self._disk_full:
-            with self._lock:
-                self._disk_full = True
-                # End the episodes now, while what they have in memory still fits
-                for episode in self._unsaved:
-                    if episode.end is None or episode.end > now:
-                        episode.end = now
-                        episode.end_date = self._date(now)
-                        episode.status = "cut_short"
+            self._disk_full = True
+            # End the episodes now, while what they have in memory still fits
+            self._cut_episodes(now)
             logger.warning(
                 f"The recordings in {RECORDINGS} take {self._disk_used / 1e9:.2f} GB. "
                 f"That leaves no room under their limit of {self._max_disk / 1e9:g} "

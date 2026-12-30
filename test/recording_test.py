@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 import rosbag2_py
+from launch.actions import RegisterEventHandler
 from action_msgs.msg import GoalInfo, GoalStatus, GoalStatusArray
 from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
@@ -120,6 +121,44 @@ def test_records_what_is_named_and_transforms(recorded):
         "state": ["/tf", "/tf_static", "/recorded_odom", "/pose"],
         "sensors": ["/camera"],
     }
+
+
+def test_the_recording_is_told_of_a_recorder_that_ended_by_itself(recorded):
+    launcher = Launcher(robot_plugin=_RecordedRobot())
+    launcher.enable_recording(
+        topics=[
+            Topic(name="pose", msg_type="Pose"),
+            Topic(name="front", msg_type="Image"),
+            Topic(name="odometry", msg_type="Odometry", use_plugin=True),
+            Topic(name="camera", msg_type="Image", use_plugin=True),
+        ]
+    )
+    recorders = ["state", "sensors", "plugin_state", "plugin_sensors"]
+    assert list(recorded(launcher)) == recorders
+    # Each recorder has a handler for the end of its process
+    handlers = [
+        entity.event_handler
+        for entity in launcher._description.entities
+        if isinstance(entity, RegisterEventHandler)
+    ]
+    assert len(handlers) == len(recorders)
+
+    # Not when it ends cleanly, or by Ctrl-C or SIGTERM
+    for code in (None, 0, -2, -15, 130, 143):
+        launcher._on_recorder_exit("state", SimpleNamespace(returncode=code), None)
+    assert launcher._recording._ended == {}
+    launcher._on_recorder_exit("plugin_sensors", SimpleNamespace(returncode=-9), None)
+    launcher._on_recorder_exit("state", SimpleNamespace(returncode=1), None)
+    assert launcher._recording._ended == {"plugin_sensors": -9, "state": 1}
+
+
+def test_a_recorder_that_ends_with_the_recipe_is_not_reported(recorded):
+    launcher = Launcher()
+    launcher.enable_recording(topics=[Topic(name="pose", msg_type="Pose")])
+    recorded(launcher)
+    launcher._is_shutting_down = True
+    launcher._on_recorder_exit("state", SimpleNamespace(returncode=-9), None)
+    assert launcher._recording._ended == {}
 
 
 def test_no_second_recorder_without_large_topics(recorded):
@@ -1147,6 +1186,47 @@ def test_the_repair_tool_closes_the_episodes_of_a_killed_recipe(
         assert done.returncode == 0, done.stderr
         assert said in done.stdout
     assert played.episode(1)["status"] == "cut_short"
+
+
+def test_recording_stops_when_a_recorder_ends_by_itself(running, capfd):
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    played.write()
+    played.write()
+    before = datetime.now().astimezone()
+    # The state recorder is killed while it writes its next file
+    unfinished = played.directory / "state" / "state_2.mcap"
+    unfinished.write_bytes(recording._MCAP_MAGIC + b"half a file")
+    time.sleep(0.2)
+    played.recorder_ended("state", -9)
+    closed_file(played, "sensors_2", time.time())
+    time.sleep(0.1)
+
+    # The episode ended where the last finished file of the recorder ends
+    episode = played.episode(1)
+    assert episode["status"] == "cut_short"
+    assert datetime.fromisoformat(episode["end"]) < before
+    assert [name for name in episode["files"] if name.startswith("state")] == [
+        "state_0.mcap",
+        "state_1.mcap",
+    ]
+    assert not unfinished.exists()
+    assert "state_2.mcap" not in played.on_disk()
+
+    # Nothing more is recorded in this run, and it is said once
+    for refused in (
+        played.start_episode({"task": "walk on"}),
+        played.keep_episode(before=0, after=1),
+    ):
+        assert (
+            not refused[0] and "'state' ended by itself with exit code -9" in refused[1]
+        )
+    closed_file(played, "sensors_3", time.time())
+    time.sleep(0.1)
+    assert not (played.episodes_directory / "episode_2.json").exists()
+    said = capfd.readouterr().out
+    assert said.count("The recorder 'state' ended by itself with exit code -9") == 1
+    assert not (played.episodes_directory / "recording.lock").exists()
 
 
 def test_the_actions_run_on_the_monitor():

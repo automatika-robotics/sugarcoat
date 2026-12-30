@@ -21,6 +21,7 @@ from typing import (
     cast,
 )
 from collections import defaultdict
+from functools import partial
 from shutil import which
 
 import launch
@@ -2333,13 +2334,12 @@ class Launcher:
         actions = {STATE: list(self._recorded_actions), SENSORS: []}
 
         self._recording = Recording(*self._recording_limits)
+        processes: Dict[str, ExecuteProcess] = {}
         for recorder, names in recorded.items():
             if names:
                 logger.info(f"Recording {', '.join(names + actions[recorder])}")
-                self._launch_group.append(
-                    self._recording.recorder(
-                        recorder, names, sent_once[recorder], actions[recorder]
-                    )
+                processes[recorder] = self._recording.recorder(
+                    recorder, names, sent_once[recorder], actions[recorder]
                 )
         # tell each plugin which of its commands are recorded, for their senders
         for plugin_id, plugin in self._plugins.items():
@@ -2366,11 +2366,35 @@ class Launcher:
                         for key in commands[recorder].get(plugin.id, {})
                     ]
                 logger.info(f"Recording {', '.join(names)}")
-                self._launch_group.append(
-                    self._recording.plugin_recorder(
-                        recorder, plugins, feedbacks[recorder], commands[recorder]
+                processes[recorder] = self._recording.plugin_recorder(
+                    recorder, plugins, feedbacks[recorder], commands[recorder]
+                )
+        for recorder, process in processes.items():
+            self._launch_group.append(process)
+            # tell the recording when the recorder ends by itself
+            self._description.add_action(
+                RegisterEventHandler(
+                    OnProcessExit(
+                        target_action=process,
+                        on_exit=partial(self._on_recorder_exit, recorder),
                     )
                 )
+            )
+
+    def _on_recorder_exit(self, recorder: str, event: Any, _context: Any) -> None:
+        """Tell the recording of a recorder that ended by itself
+
+        :param recorder: Name of the recorder
+        :param event: Exit of its process
+        """
+        # skip an end with the recipe, and one by Ctrl-C or SIGTERM
+        if (
+            self._recording is None
+            or self._is_shutting_down
+            or event.returncode in (None, 0, -2, -15, 130, 143)
+        ):
+            return
+        self._recording.recorder_ended(recorder, event.returncode)
 
     def _setup_external_processors(self, component: BaseComponent) -> None:
         """Serve the component's external processors to its own process"""
