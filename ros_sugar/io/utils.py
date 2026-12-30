@@ -351,19 +351,8 @@ def read_compressed_image(img, parsed_fmt: Dict, prefer_rgb: bool = True) -> np.
             if cv_im is None:
                 raise ValueError("Failed to decode JPEG color image")
 
-            # Decide whether to convert to RGB:
-            convert_to_rgb = False
-            if comp_pixfmt:
-                # If compressed pixfmt explicitly says 'rgb8' or 'rgb16' -> convert to RGB
-                if comp_pixfmt.startswith("rgb"):
-                    convert_to_rgb = True
-                elif comp_pixfmt.startswith("bgr"):
-                    convert_to_rgb = False
-            else:
-                # fallback: user preference
-                convert_to_rgb = bool(prefer_rgb)
-
-            if convert_to_rgb:
+            # Convert the decoded BGR picture to RGB
+            if prefer_rgb:
                 cv_im = cv2.cvtColor(cv_im, cv2.COLOR_BGR2RGB)
             return cv_im
 
