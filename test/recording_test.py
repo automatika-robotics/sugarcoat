@@ -1456,7 +1456,7 @@ def test_a_plugin_recorder_writes_what_comes_on_the_bus(tmp_path):
         "commands": {plugin.id: {"velocity": "geometry_msgs/msg/Twist"}},
         "directory": str(tmp_path),
         # Room for two frames
-        "max_file_size": 2_500_000,
+        "max_file_size": 1_000_000,
     }
     # Send commands as a component in a process of its own does
     plugin._set_recorded(["velocity"])
