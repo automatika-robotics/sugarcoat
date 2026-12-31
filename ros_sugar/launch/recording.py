@@ -725,9 +725,17 @@ class Recording:
                     data = serialize_message(
                         TFMessage(transforms=list(self._fixed_transforms.values()))
                     )
-                # Keep a message that differs, for a new file
                 kept = self._sent_once_messages.get(topic, ())
-                if kept[:2] != (types[topic], data):
+                same = kept[:2] == (types[topic], data)
+                # NOTE: The bytes that pad a field are not set, so the same message
+                # can come as different bytes. Compare as messages when the bytes differ
+                if not same and kept[:1] == (types[topic],):
+                    kind = get_message(types[topic])
+                    same = deserialize_message(kept[1], kind) == deserialize_message(
+                        data, kind
+                    )
+                # Keep a message that differs, for a new file
+                if not same:
                     self._sent_once_messages[topic] = (types[topic], data, stamp)
                     self._sent_once_file = None
         except RuntimeError as e:

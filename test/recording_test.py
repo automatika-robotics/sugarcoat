@@ -804,6 +804,27 @@ def test_a_new_file_is_written_only_for_a_message_that_differs(running):
     assert saved.info.width == 5
 
 
+def test_the_same_message_in_other_bytes_gets_no_new_file(running, monkeypatch):
+    played = running(keep_before=0.0, sent_once=["/map"])
+    grid = serialize_message(OccupancyGrid())
+    # Set the bytes that pad the empty frame name
+    padded = [grid[:17] + bytes([value] * 3) + grid[20:] for value in (0, 0xAB)]
+    assert deserialize_message(padded[1], OccupancyGrid) == OccupancyGrid()
+    for data in padded:
+        monkeypatch.setattr(
+            sys.modules[__name__], "serialize_message", lambda _, data=data: data
+        )
+        played.write(sent_once=[("/map", OccupancyGrid())])
+        assert played.keep_episode(before=0, after=0)[0]
+        played.write()
+        played.write()
+
+    assert [played.episode(number)["sent_once"] for number in (1, 2)] == [
+        "sent_once_0.mcap",
+        "sent_once_0.mcap",
+    ]
+
+
 def test_a_damaged_file_is_skipped_for_what_is_sent_once(running):
     played = running(keep_before=0.0, sent_once=["/map"])
     (played.directory / "state").mkdir()
