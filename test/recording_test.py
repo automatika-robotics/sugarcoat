@@ -1892,7 +1892,7 @@ def test_a_recipe_records_what_a_plugin_gets_from_an_sdk(tmp_path):
             # Start the episode when both recorders of the bus write
             if publisher is None and len(files) == 2:
                 publisher = subprocess.Popen(
-                    ["ros2", "topic", "pub", "--rate", "100", "/recording_task"]
+                    ["ros2", "topic", "pub", "--rate", "5", "/recording_task"]
                     + ["std_msgs/msg/String", "{data: hello}"],
                     stdout=subprocess.DEVNULL,
                 )
