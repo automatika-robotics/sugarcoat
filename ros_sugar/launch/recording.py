@@ -112,6 +112,7 @@ def recorder_process(
     topics: Iterable[str],
     directory: str,
     max_file_size: int,
+    sent_once: Iterable[str] = (),
     actions: Iterable[str] = (),
 ) -> ExecuteProcess:
     """A ROS recorder in its own process, writing to ``<directory>/<name>``
@@ -124,11 +125,14 @@ def recorder_process(
     :type directory: str
     :param max_file_size: Bytes after which a file ends before its duration
     :type max_file_size: int
+    :param sent_once: The topics among them that are sent once
+    :type sent_once: Iterable[str]
     :param actions: Full names of the actions to record the goals, feedback and
         status of
     :type actions: Iterable[str]
     """
     topics, actions = list(topics), list(actions)
+    sent_once = set(sent_once)
     # Add topics from action servers
     for action in actions:
         topics += [
@@ -156,8 +160,12 @@ def recorder_process(
             "durability": "best_available",
         }
         qos_file = os.path.join(directory, f"{name}_qos.yaml")
+        # NOTE: Leave out the topics sent once to keep them latched on Zenoh
         with open(qos_file, "w") as file:
-            yaml.safe_dump({topic: dict(profile) for topic in topics}, file)
+            yaml.safe_dump(
+                {topic: dict(profile) for topic in topics if topic not in sent_once},
+                file,
+            )
         cmd += ["--qos-profile-overrides-path", qos_file]
 
     distro = os.environ.get("ROS_DISTRO", "").lower()
@@ -412,6 +420,7 @@ class Recording:
             [TICK_TOPIC, *topics],
             str(self.directory),
             self._max_memory // 8,
+            sent_once,
             actions,
         )
 

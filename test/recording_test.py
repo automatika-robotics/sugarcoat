@@ -17,11 +17,12 @@ import cv2
 import numpy as np
 import pytest
 import rosbag2_py
+import yaml
 from launch.actions import RegisterEventHandler
 from action_msgs.msg import GoalInfo, GoalStatus, GoalStatusArray
 from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
-from rclpy.qos import DurabilityPolicy
+from rclpy.qos import DurabilityPolicy, ReliabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
 from sensor_msgs.msg import CompressedImage, Image, JointState, LaserScan, PointCloud2
 from std_msgs.msg import ByteMultiArray, String
@@ -734,6 +735,17 @@ def test_every_goal_has_an_episode_of_its_own(running):
     assert datetime.fromisoformat(third["end"]) < datetime.fromisoformat(second["end"])
     assert set(third["files"]) < set(second["files"])
     assert played.on_disk() == sorted(second["files"])
+
+
+def test_a_topic_sent_once_is_left_out_of_the_recorder_settings(running):
+    played = running()
+    played.recorder("state", ["/tf", "/tf_static"], ["/tf_static"])
+    settings = played.directory / "state_qos.yaml"
+    # Expect no settings on Humble
+    if not hasattr(ReliabilityPolicy, "BEST_AVAILABLE"):
+        assert not settings.exists()
+        return
+    assert set(yaml.safe_load(settings.read_text())) == {recording.TICK_TOPIC, "/tf"}
 
 
 def test_what_is_sent_once_is_saved_with_every_episode(running):
