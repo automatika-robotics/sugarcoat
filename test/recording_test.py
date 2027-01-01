@@ -549,8 +549,7 @@ def running(monkeypatch, tmp_path):
             for path in paths:
                 with open(path, "ab") as file:
                     file.write(recording._MCAP_MAGIC)
-            # Seen by the thread
-            time.sleep(0.06)
+            checked(self)
 
         def sent_once(self, number):
             """The messages in the file an episode names for what was sent once"""
@@ -580,6 +579,17 @@ def running(monkeypatch, tmp_path):
     for played in started:
         if played.directory.exists():
             played.close()
+
+
+def checked(played):
+    """Waits for a check of the thread that starts from now, and for its end"""
+    deadline = time.monotonic() + 30
+    # Wait for the check after it too, which starts when it has ended
+    for _ in range(2):
+        since = time.monotonic()
+        while played._thread.is_alive() and played._last_check <= since:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
 
 
 def both(*numbers):
@@ -842,7 +852,7 @@ def test_a_damaged_file_is_skipped_for_what_is_sent_once(running):
     (played.directory / "state").mkdir()
     damaged = recording._MCAP_MAGIC + bytes(1000) + recording._MCAP_MAGIC
     (played.directory / "state" / "state_damaged.mcap").write_bytes(damaged)
-    time.sleep(0.1)
+    checked(played)
 
     assert played.keep_episode(before=0, after=0)[0]
     played.write()
@@ -1081,7 +1091,7 @@ def test_a_killed_recipe_leaves_its_episodes_for_a_repair(running, capfd):
     closed_file(played, "state_1", now + 5)
     # An episode that was stopped before the kill, but not saved yet
     played.keep_episode(before=0, after=1, reason="mark")
-    time.sleep(0.1)
+    checked(played)
     assert played.on_disk() == both(0, 1)
     stopped = played.episode(2)["end"]
     assert played.episode(2)["status"] == "recording"
@@ -1181,7 +1191,7 @@ def test_a_repair_ends_an_episode_at_its_start_without_a_file_of_each_recorder(
     played.start_episode({"task": "walk"})
     # Only one recorder got a file to disk before the kill
     closed_file(played, "state_0", time.time())
-    time.sleep(0.1)
+    checked(played)
     assert played.on_disk() == ["state_0.mcap"]
     kill(played)
     running()
@@ -1382,7 +1392,7 @@ def test_recording_stops_when_a_recorder_ends_by_itself(running, capfd):
     time.sleep(0.2)
     played.recorder_ended("state", -9)
     closed_file(played, "sensors_2", time.time())
-    time.sleep(0.1)
+    checked(played)
 
     # The episode ended where the last finished file of the recorder ends
     episode = played.episode(1)
@@ -1404,7 +1414,7 @@ def test_recording_stops_when_a_recorder_ends_by_itself(running, capfd):
             not refused[0] and "'state' ended by itself with exit code -9" in refused[1]
         )
     closed_file(played, "sensors_3", time.time())
-    time.sleep(0.1)
+    checked(played)
     assert not (played.episodes_directory / "episode_2.json").exists()
     said = capfd.readouterr().out
     assert said.count("The recorder 'state' ended by itself with exit code -9") == 1
