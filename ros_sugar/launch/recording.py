@@ -269,6 +269,8 @@ class _Episode:
     status: Literal["recording", "saved", "cut_short", "incomplete"] = "recording"
     files: List[str] = field(factory=list)
     lost_files: List[str] = field(factory=list)
+    # Topics of the recipe to record
+    topics: List[str] = field(factory=list)
     # File with what was sent once before the episode
     sent_once: Optional[str] = None
     _written: Optional[Dict] = None
@@ -284,6 +286,7 @@ class _Episode:
             "end": self.end_date,
             "status": self.status,
             "files": self.files,
+            "topics": self.topics,
         }
         if self.lost_files:
             content["lost_files"] = list(self.lost_files)
@@ -357,6 +360,8 @@ class Recording:
         # When the file a recorder is writing was started, at the earliest
         self._open_since: Dict[str, float] = {}
 
+        # Topics of the recipe to record, named in every episode file
+        self._topics: List[str] = []
         # Topics sent once, by recorder
         self._sent_once: Dict[str, Set[str]] = {}
         # Newest message of each of them, as type, data and time
@@ -412,6 +417,8 @@ class Recording:
         :type actions: Iterable[str]
         """
         self._open_since[name] = self._available_from
+        # Keep the topics of the recipe for the episode files
+        self._topics += [topic for topic in topics if topic not in ("/tf", TF_STATIC)]
         if sent_once:
             self._sent_once[name] = set(sent_once)
         # The memory limit deletes whole files so new file is at most 1/8 of it
@@ -427,6 +434,7 @@ class Recording:
     def plugin_recorder(
         self,
         name: str,
+        topics: List[str],
         plugins: List[Any],
         feedbacks: Dict[str, List[str]],
         commands: Dict[str, Dict[str, str]],
@@ -436,6 +444,8 @@ class Recording:
 
         :param name: `PLUGIN_STATE` or `PLUGIN_SENSORS`
         :type name: str
+        :param topics: Names of the feedbacks and the commands in the files
+        :type topics: List[str]
         :param plugins: The plugins, attached to their bus
         :type plugins: List[Plugin]
         :param feedbacks: Keys of their feedbacks to record, by plugin id
@@ -444,6 +454,7 @@ class Recording:
         :type commands: Dict[str, Dict[str, str]]
         """
         self._open_since[name] = self._available_from
+        self._topics += topics
         recorder = {
             "name": name,
             "plugins": [plugin.to_spec() for plugin in plugins],
@@ -552,6 +563,7 @@ class Recording:
             end=end,
             start_date=self._date(start),
             end_date=None if end is None else self._date(end),
+            topics=self._topics,
         )
         self._unsaved.append(episode)
         message = f"Recording {episode.path.stem} of {episode.path.parent}"

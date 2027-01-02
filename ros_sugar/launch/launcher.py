@@ -2367,7 +2367,7 @@ class Launcher:
                     ]
                 logger.info(f"Recording {', '.join(names)}")
                 processes[recorder] = self._recording.plugin_recorder(
-                    recorder, plugins, feedbacks[recorder], commands[recorder]
+                    recorder, names, plugins, feedbacks[recorder], commands[recorder]
                 )
         for recorder, process in processes.items():
             self._launch_group.append(process)

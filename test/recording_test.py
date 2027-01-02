@@ -125,6 +125,7 @@ def test_records_what_is_named_and_transforms(recorded):
         "state": ["/tf", "/tf_static", "/recorded_odom", "/pose"],
         "sensors": ["/camera"],
     }
+    assert launcher._recording._topics == ["/recorded_odom", "/pose", "/camera"]
 
 
 def test_the_recording_is_told_of_a_recorder_that_ended_by_itself(recorded):
@@ -363,6 +364,10 @@ def test_plugin_feedback_that_is_not_on_ros_is_recorded_from_the_bus(recorded):
             "commands": {},
         },
     }
+    assert launcher._recording._topics == [
+        "/plugin/recordedrobot/feedback/odometry",
+        "/plugin/recordedrobot/feedback/camera",
+    ]
 
 
 @pytest.mark.parametrize("named_by", ["component", "topic"])
@@ -660,6 +665,15 @@ def test_an_episode_is_moved_to_disk_and_the_rest_deleted(running):
     assert "state_0.mcap" not in episode["files"]
     assert played.on_disk() == sorted(episode["files"])
     assert played.in_memory() == []
+
+
+def test_an_episode_names_the_topics_of_the_recipe(running):
+    played = running()
+    played.recorder("state", ["/tf", "/tf_static", "/odom"])
+    played.recorder("sensors", ["/camera"])
+    assert played.start_episode({"task": "pick up the cup"})[0]
+    played.write()
+    assert played.episode(1)["topics"] == ["/odom", "/camera"]
 
 
 def test_an_event_keeps_what_was_before_it_and_shares_files(running):
