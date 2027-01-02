@@ -60,7 +60,7 @@ from .recording import (
     Recording,
     carries_raw_bytes,
 )
-from .signals import sigterm_shuts_down
+from .signals import sigint_raises_once, sigterm_shuts_down
 from .system_info import (
     serialize_component,
     serialize_event,
@@ -2628,7 +2628,7 @@ class Launcher:
         self.ls = LaunchService(debug=debug)
         self.ls.include_launch_description(self._description)
 
-        with sigterm_shuts_down(self.ls):
+        with sigterm_shuts_down(self.ls), sigint_raises_once():
             return self.ls.run(shutdown_when_idle=False)
 
     def configure(

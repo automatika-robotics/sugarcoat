@@ -1,8 +1,11 @@
-"""Tests for how the launcher takes SIGTERM.
+"""Tests for how the launcher takes SIGTERM and SIGINT.
 
 A SIGTERM is what systemd, docker and `kill` send. ROS launch before 3.10 dies
 on it at once and leaves its processes running; the launcher gives it the
 treatment SIGINT gets, as ros2/launch#712 does upstream.
+
+A SIGINT also raises `KeyboardInterrupt` in the launcher, which can leave the
+launch running when the signal comes twice, as it does under `pixi run`.
 """
 
 import os
@@ -16,7 +19,12 @@ import time
 import pytest
 from launch.utilities.signal_management import AsyncSafeSignalManager
 
-from ros_sugar.launch.signals import launch_handles_sigterm, sigterm_shuts_down
+from ros_sugar.launch import signals
+from ros_sugar.launch.signals import (
+    launch_handles_sigterm,
+    sigint_raises_once,
+    sigterm_shuts_down,
+)
 
 
 def test_the_shim_is_only_in_place_while_launch_needs_it():
@@ -45,6 +53,48 @@ def test_nothing_is_installed_outside_the_main_thread():
     thread.start()
     thread.join()
     assert seen == [previous]
+
+
+def test_a_sigint_raises_once_while_a_launch_runs():
+    with sigint_raises_once():
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+        # Raise nothing for the repeat
+        signal.raise_signal(signal.SIGINT)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_a_later_sigint_raises_again(monkeypatch):
+    monkeypatch.setattr(signals, "SIGINT_REPEAT", 0.05)
+    with sigint_raises_once():
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+        time.sleep(0.1)
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+
+
+def test_a_sigint_handler_of_the_recipe_is_kept():
+    for own in (signal.SIG_IGN, lambda signum, frame: None):
+        previous = signal.signal(signal.SIGINT, own)
+        try:
+            with sigint_raises_once():
+                assert signal.getsignal(signal.SIGINT) is own
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+
+def test_sigint_is_left_alone_outside_the_main_thread():
+    seen = []
+
+    def run():
+        with sigint_raises_once():
+            seen.append(signal.getsignal(signal.SIGINT))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    assert seen == [signal.default_int_handler]
 
 
 LAUNCH_SCRIPT = textwrap.dedent(
