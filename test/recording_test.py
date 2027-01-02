@@ -1128,7 +1128,7 @@ def test_a_killed_recipe_leaves_its_episodes_for_a_repair(running, capfd):
     assert played.episode(1)["status"] == "recording"
     assert played.episode(1)["end"] is None
 
-    assert Recording.repair() == {played.episodes_directory.name: 2}
+    assert Recording.repair() == {played.episodes_directory.name: (2, 0)}
     episode = played.episode(1)
     assert episode["status"] == "cut_short"
     assert sorted(episode["files"]) == both(0, 1)
@@ -1187,7 +1187,7 @@ def test_a_repair_names_only_the_files_that_are_on_disk(running):
     kill(played)
     running()
 
-    assert Recording.repair() == {played.episodes_directory.name: 1}
+    assert Recording.repair() == {played.episodes_directory.name: (1, 0)}
     episode = played.episode(1)
     assert sorted(episode["files"]) == [
         "sensors_0.mcap",
@@ -1210,7 +1210,7 @@ def test_a_repair_ends_an_episode_at_its_start_without_a_file_of_each_recorder(
     kill(played)
     running()
 
-    assert Recording.repair() == {played.episodes_directory.name: 1}
+    assert Recording.repair() == {played.episodes_directory.name: (1, 0)}
     episode = played.episode(1)
     assert episode["status"] == "cut_short"
     assert episode["files"] == ["state_0.mcap"]
@@ -1218,6 +1218,39 @@ def test_a_repair_ends_an_episode_at_its_start_without_a_file_of_each_recorder(
         episode["start"]
     )
     assert abs(length) < timedelta(seconds=0.001)
+
+
+def test_a_repair_removes_an_episode_with_no_file_on_disk(running):
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    played.write()
+    played.stop_episode()
+    played.write()
+    played.write()
+    # An episode that got no file to disk before the kill
+    played.start_episode({"task": "turn"})
+    checked(played)
+    assert played.episode(2)["files"] == []
+    kill(played)
+    running()
+
+    run = played.episodes_directory
+    assert Recording.repair() == {run.name: (0, 1)}
+    assert [path.name for path in run.glob("episode_*.json")] == ["episode_1.json"]
+    assert played.episode(1)["status"] == "saved"
+    assert played.on_disk() == sorted(played.episode(1)["files"])
+
+
+def test_a_repair_removes_a_run_whose_only_episode_has_no_file_on_disk(running):
+    played = running(keep_before=0.0)
+    played.start_episode({"task": "walk"})
+    checked(played)
+    kill(played)
+    running()
+
+    assert Recording.repair() == {played.episodes_directory.name: (0, 1)}
+    assert not played.episodes_directory.exists()
+    assert Recording.repair() == {}
 
 
 def test_the_recordings_tool_closes_the_episodes_of_a_killed_recipe(
@@ -1228,17 +1261,22 @@ def test_the_recordings_tool_closes_the_episodes_of_a_killed_recipe(
     played = running(keep_before=0.0)
     played.start_episode({"task": "walk"})
     played.write()
+    # An episode that got no file to disk before the kill
+    played.keep_episode(before=0, after=1, reason="mark")
+    checked(played)
     kill(played)
     running()
 
+    run = played.episodes_directory
     for said in (
-        f"{played.episodes_directory.name}: closed 1 recording episodes",
+        f"{run.name}: closed 1 recording episodes, removed 1 with no data on disk",
         "Nothing to repair in ~/emos/recordings",
     ):
         done = recordings_tool(home, "repair")
         assert done.returncode == 0, done.stderr
         assert said in done.stdout
     assert played.episode(1)["status"] == "cut_short"
+    assert not (run / "episode_2.json").exists()
 
 
 def recordings_tool(home, *arguments):

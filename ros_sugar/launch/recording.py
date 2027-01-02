@@ -971,16 +971,19 @@ class Recording:
                 os.close(lock)
 
     @staticmethod
-    def repair() -> Dict[str, int]:
-        """Closes the episodes that killed recipes left as still recording. An
-        episode ends where the last finished files of all its recorders end
+    def repair() -> Dict[str, Tuple[int, int]]:
+        """Closes the episodes that killed recipes left as still recording, and
+        removes the ones with no file on disk. An episode ends where the last
+        finished files of all its recorders end
 
-        :return: Number of episodes closed, by run folder
-        :rtype: Dict[str, int]
+        :return: Number of episodes closed and removed, by run folder
+        :rtype: Dict[str, Tuple[int, int]]
         """
-        closed = {}
+        repaired = {}
         for run, recorders in Recording._killed_recipes():
-            closed[run.name] = 0
+            closed = 0
+            # Numbers of the episodes with no file on disk
+            empty = []
             for path in run.glob("episode_*.json"):
                 episode = json.loads(path.read_text())
                 if episode["status"] != "recording":
@@ -989,6 +992,10 @@ class Recording:
                 episode["files"] = [
                     name for name in episode["files"] if (run / name).exists()
                 ]
+                # Leave an episode with no file to be removed
+                if not episode["files"]:
+                    empty.append(int(path.stem.rsplit("_", 1)[1]))
+                    continue
                 start = datetime.fromisoformat(episode["start"]).timestamp()
                 # Get the time at which each recorder closed its last file
                 ends = [
@@ -1011,12 +1018,16 @@ class Recording:
                 partial = path.with_suffix(".part")
                 partial.write_text(json.dumps(episode, indent=2, ensure_ascii=False))
                 os.replace(partial, path)
-                closed[run.name] += 1
+                closed += 1
             # Remove what was being written and unfinished, then the lock file
             for partial in run.glob("*.part"):
                 partial.unlink()
             (run / _LOCK_FILE).unlink()
-        return closed
+            # Remove the episodes with no file, and the folder with its last episode
+            for number in empty:
+                Recording.remove(run.name, number)
+            repaired[run.name] = (closed, len(empty))
+        return repaired
 
     @staticmethod
     def remove(run: str, episode: Optional[int] = None) -> None:

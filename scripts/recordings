@@ -18,10 +18,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.command == "repair":
-        closed = Recording.repair()
-        for run, episodes in closed.items():
-            print(f"{run}: closed {episodes} recording episodes")
-        if not closed:
+        repaired = Recording.repair()
+        for run, (closed, removed) in repaired.items():
+            said = f"{run}: closed {closed} recording episodes"
+            if removed:
+                said += f", removed {removed} with no data on disk"
+            print(said)
+        if not repaired:
             print(f"Nothing to repair in {RECORDINGS}")
     else:
         try:
