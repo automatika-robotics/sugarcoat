@@ -65,6 +65,18 @@ scripts/ui_security
 DESTINATION lib/${PROJECT_NAME}
 )
 
+# Data recorder for robot plugins
+install(PROGRAMS
+scripts/plugin_recorder
+DESTINATION lib/${PROJECT_NAME}
+)
+
+# Repair and removal of recordings
+install(PROGRAMS
+scripts/recordings
+DESTINATION lib/${PROJECT_NAME}
+)
+
 #NOTE: Remove testing for ROS build farm until required package names are merged in rosdistro
 # if(BUILD_TESTING)
 #   find_package(ament_lint_auto REQUIRED)

@@ -23,7 +23,8 @@ jobs:
       - name: Install system dependencies
         run: |
           apt-get update
-          apt-get install -y python3-pip
+          apt-get install -y --no-upgrade python3-pip \
+              ros-${{ matrix.ros_distro }}-rosbag2-storage-mcap
           pip install pytest
 
       - name: Build workspace

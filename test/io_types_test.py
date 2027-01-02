@@ -23,6 +23,7 @@ from typing import List, Optional, Tuple
 
 import math
 import base64
+import cv2
 import numpy as np
 import pytest
 from geometry_msgs.msg import Pose as ROSPose
@@ -34,6 +35,7 @@ from std_msgs.msg import Float32MultiArray, MultiArrayDimension
 from ros_sugar.io import Topic, get_msg_type
 from ros_sugar.io.callbacks import (
     CameraInfoCallback,
+    CompressedImageCallback,
     ImageCallback,
     LaserScanCallback,
     OccupancyGridCallback,
@@ -50,7 +52,7 @@ from ros_sugar.io.datatypes import (
     PointCloudData,
     read_camera_info,
 )
-from ros_sugar.io.utils import depth_image_metadata
+from ros_sugar.io.utils import compress_image, depth_image_metadata
 from ros_sugar.io import supported_types
 
 
@@ -922,7 +924,7 @@ def test_grid_ui_content():
     assert content["frame_id"] == "map"
     assert content["width"] == 3
     assert content["height"] == 2
-    decoded = np.frombuffer(base64.b64decode(content["data"]), dtype=np.int8)
+    decoded = np.frombuffer(content["data"], dtype=np.int8)
     np.testing.assert_array_equal(decoded, data)
 
 
@@ -1635,6 +1637,67 @@ def test_image_from_an_unknown_layout_asks_for_the_encoding():
         Image.convert(np.zeros((4, 6), dtype=np.float16))
     with pytest.raises(ValueError, match="\\(H, W\\)"):
         Image.convert(np.zeros(24, dtype=np.uint8))
+
+
+@pytest.mark.parametrize(
+    "encoding, channels, compressed_format, read_back",
+    [
+        ("rgb8", 3, "rgb8; jpeg compressed bgr8", [0, 0, 255]),
+        ("bgr8", 3, "bgr8; jpeg compressed bgr8", [255, 0, 0]),
+        ("rgba8", 4, "rgba8; jpeg compressed bgr8", [0, 0, 255]),
+        ("bgra8", 4, "bgra8; jpeg compressed bgr8", [255, 0, 0]),
+        ("mono8", 1, "mono8; jpeg compressed mono8", 255),
+    ],
+)
+def test_an_image_is_compressed_as_the_ros_transport_does(
+    encoding, channels, compressed_format, read_back
+):
+    """The format and the pixels are those of `compressed_image_transport`"""
+    pixels = np.zeros((4, 6, channels), dtype=np.uint8)
+    pixels[..., 0] = 255
+    # Pad every row with two bytes
+    rows = np.pad(pixels.reshape(4, -1), ((0, 0), (0, 2)), constant_values=99)
+    msg = Image(height=4, width=6, encoding=encoding, step=rows.shape[1])
+    msg.header.frame_id = "front_optical"
+    msg.header.stamp.sec = 12
+    msg.data = rows.tobytes()
+
+    compressed = compress_image(msg, quality=95)
+
+    assert compressed.format == compressed_format
+    assert compressed.header == msg.header
+    decoded = cv2.imdecode(
+        np.frombuffer(compressed.data, dtype=np.uint8), cv2.IMREAD_UNCHANGED
+    )
+    assert decoded.shape[:2] == (4, 6)
+    np.testing.assert_allclose(decoded, np.full_like(decoded, read_back), atol=2)
+
+
+@pytest.mark.parametrize("encoding", ["rgb8", "bgr8", "rgba8", "bgra8"])
+def test_a_compressed_image_reads_back_as_the_image_it_was_made_from(encoding):
+    """The package's own callbacks give the same pixels for both, in the same order"""
+    ramp = np.linspace(0, 255, 64, dtype=np.uint8)
+    pixels = np.stack([np.tile(ramp, (48, 1)), np.tile(ramp[::-1], (48, 1))], axis=2)
+    pixels = np.dstack([pixels, np.full((48, 64), 128, dtype=np.uint8)])
+    if encoding.endswith("a8"):
+        pixels = np.dstack([pixels, np.full((48, 64), 255, dtype=np.uint8)])
+    msg = Image(height=48, width=64, encoding=encoding, step=64 * pixels.shape[2])
+    msg.data = pixels.tobytes()
+
+    image = _fed_callback(ImageCallback, "Image", msg).get_output()
+    compressed = _fed_callback(
+        CompressedImageCallback, "CompressedImage", compress_image(msg, quality=95)
+    ).get_output()
+
+    assert compressed.shape == image.shape == (48, 64, 3)
+    np.testing.assert_allclose(compressed, image, atol=6)
+
+
+def test_an_image_that_jpeg_cannot_hold_is_not_compressed():
+    msg = Image(height=2, width=2, encoding="16UC1", step=4)
+    msg.data = bytes(8)
+    with pytest.raises(ValueError, match="Unsupported encoding for JPEG: 16UC1"):
+        compress_image(msg, quality=95)
 
 
 def test_camera_info_from_raw_intrinsics_round_trips_through_the_reader():

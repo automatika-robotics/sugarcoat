@@ -12,7 +12,8 @@ from typing import Any, Callable, Dict, List, Optional, Union, Tuple
 from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.qos import DurabilityPolicy
+from rclpy.qos import DurabilityPolicy, qos_profile_action_status_default
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from automatika_ros_sugar.srv import (
     ChangeParameter,
     ChangeParameters,
@@ -23,6 +24,7 @@ from automatika_ros_sugar.srv import (
 from lifecycle_msgs.srv import ChangeState as ChangeStateSrv
 from lifecycle_msgs.srv import GetState as GetStateSrv
 from lifecycle_msgs.msg import State, Transition
+from rosidl_runtime_py.convert import message_to_ordereddict
 from std_msgs.msg import String
 
 from .. import base_clients
@@ -47,6 +49,7 @@ from ._action_registry import (
 from .routine import Routine, RoutineStatus
 from ..utils import ActionReturnType, destroy_action_entities, parse_action_result
 from ..launch import logger
+from ..launch.recording import GOAL_TOPIC, TICK_TOPIC
 
 
 def _owning_component(method: Optional[Callable]) -> Optional[str]:
@@ -140,6 +143,15 @@ _SHUTDOWN_GOAL_GRACE = 2.0
 #: Seconds a step's call is given past its own timeout, so the action's watch
 #: is what decides it has taken too long, not the service client
 _CALL_GRACE = 5.0
+
+_NO_RECORDING = "This recipe records nothing, call `enable_recording` on the launcher"
+
+#: Result written to the episode of a goal, by the state it ended in
+_GOAL_RESULTS = {
+    GoalStatus.STATUS_SUCCEEDED: "succeeded",
+    GoalStatus.STATUS_CANCELED: "canceled",
+    GoalStatus.STATUS_ABORTED: "aborted",
+}
 
 
 def _call_timeout(action) -> float:
@@ -252,6 +264,9 @@ class Monitor(Node):
         "update_parameter",
         "update_parameters",
         "wait",
+        "start_recording",
+        "stop_recording",
+        "save_recording",
     )
 
     def __init__(
@@ -378,6 +393,12 @@ class Monitor(Node):
         # The recipe's plugins, by id, to resolve event topics declared with
         # use_plugin. Handed over by the Launcher, see `set_plugins`
         self._plugins: Dict[str, Any] = {}
+        # The recipe's recording, handed over by the Launcher
+        self._recording: Optional[Any] = None
+        # Type of each recorded action, by full name
+        self._recorded_actions: Dict[str, Any] = {}
+        # Results of the goals each of them lists as ended, by goal id
+        self._ended_goals: Dict[str, Dict[str, str]] = {}
         # Event topic names fed from a plugin's feedback bus channel, by channel
         self.__plugin_feed_aliases: Dict[str, set] = {}
         self._blackboard_lock = threading.Lock()
@@ -496,6 +517,29 @@ class Monitor(Node):
 
         # Activate event monitoring
         self._activate_event_monitoring()
+
+        # Create a recording tick publisher
+        if self._recording is not None:
+            # A recorder ends a file only when a message comes
+            tick = self.create_publisher(String, TICK_TOPIC, 10)
+            self.create_timer(1.0, lambda: tick.publish(String()))
+            # Listen to the goals of the recorded action servers, one at a time
+            goals_group = MutuallyExclusiveCallbackGroup()
+            for action, action_type in self._recorded_actions.items():
+                self.create_subscription(
+                    action_type.Impl.SendGoalService.Request,
+                    GOAL_TOPIC.format(action),
+                    partial(self._start_goal_recording, action),
+                    10,
+                    callback_group=goals_group,
+                )
+                self.create_subscription(
+                    GoalStatusArray,
+                    f"{action}/_action/status",
+                    partial(self._stop_goal_recordings, action),
+                    qos_profile_action_status_default,
+                    callback_group=goals_group,
+                )
 
         # Create main services clients
         if self._service_components is not None:
@@ -1755,6 +1799,13 @@ class Monitor(Node):
                         action.executable = partial(
                             method, *action._args, **action._kwargs
                         )
+                    # Any action with fallback is routed here and for failed
+                    # actions, fallback is run from here in their place
+                    fallback = getattr(action, "fallback", None)
+                    if fallback and getattr(action, "on_fail", None) == "fallback":
+                        self.__route_routine_action(action)
+                        fallback.set_host(self)
+                        self.__route_routine_action(fallback)
                     # register action to the event
                     event.register_actions(action)
                 _register(event)
@@ -2506,6 +2557,82 @@ class Monitor(Node):
         if routine is None:
             return False, f"Unknown routine '{routine_name}'"
         return routine.abort(reason)
+
+    def set_recording(
+        self, recording: Any, actions: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Install the recording the episode actions work on.
+
+        :param recording: The recipe's recording, kept by the Launcher
+        :param actions: Type of each recorded action, by full name. Every goal
+            of one is recorded as an episode
+        """
+        self._recording = recording
+        self._recorded_actions = actions or {}
+
+    def _start_goal_recording(self, action: str, msg: Any) -> None:
+        """Start recording an episode for a goal that an action server accepted
+
+        :param action: Full name of the action
+        :param msg: The goal with its id, as the action server published it
+        """
+        goal_id = bytes(msg.goal_id.uuid).hex()
+        self._recording.start_episode({
+            "action": action,
+            "goal_id": goal_id,
+            "goal": message_to_ordereddict(msg.goal),
+        })
+        # End it at once when the goal ended before its message came
+        result = self._ended_goals.get(action, {}).get(goal_id)
+        if result:
+            self._recording.stop_episode(goal_id, result)
+
+    def _stop_goal_recordings(self, action: str, msg: GoalStatusArray) -> None:
+        """End the episodes of the goals that ended
+
+        :param action: Full name of the action
+        :param msg: States of the goals of the action server
+        """
+        self._ended_goals[action] = {
+            bytes(status.goal_info.goal_id.uuid).hex(): _GOAL_RESULTS[status.status]
+            for status in msg.status_list
+            if status.status in _GOAL_RESULTS
+        }
+        for goal_id, result in self._ended_goals[action].items():
+            self._recording.stop_episode(goal_id, result)
+
+    def start_recording(self, task: str = "", **_) -> ActionReturnType:
+        """Start recording an episode, until `stop_recording`
+
+        :param task: What is done in the episode
+        :rtype: ActionReturnType
+        """
+        if self._recording is None:
+            return False, _NO_RECORDING
+        return self._recording.start_episode({"task": task})
+
+    def stop_recording(self, **_) -> ActionReturnType:
+        """End the episode begun with `start_recording`
+
+        :rtype: ActionReturnType
+        """
+        if self._recording is None:
+            return False, _NO_RECORDING
+        return self._recording.stop_episode()
+
+    def save_recording(
+        self, before: float = 10.0, after: float = 10.0, reason: str = "", **_
+    ) -> ActionReturnType:
+        """Keep the time around this moment as an episode
+
+        :param before: Seconds to keep from before
+        :param after: Seconds to keep from after
+        :param reason: Why it is kept
+        :rtype: ActionReturnType
+        """
+        if self._recording is None:
+            return False, _NO_RECORDING
+        return self._recording.keep_episode(float(before), float(after), reason)
 
     def get_routine_state(self, routine_name: str, **_) -> ActionReturnType:
         """Where a routine has got to, as JSON

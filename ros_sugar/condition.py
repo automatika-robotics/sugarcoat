@@ -480,7 +480,8 @@ class ConditionOperators:
     @staticmethod
     def _unwrap_list(op_obj) -> Union[List, Tuple]:
         val = ConditionOperators._unwrap(op_obj)
-        return val if isinstance(val, (list, tuple)) else [val]
+        sequence_types = (list, tuple, array.array, np.ndarray)
+        return val if isinstance(val, sequence_types) else [val]
 
     @staticmethod
     @_register
@@ -512,28 +513,32 @@ class ConditionOperators:
     def contains_any(op_obj, ref_list):
         """Topic (list) contains ANY of Reference (list)"""
         val_list = ConditionOperators._unwrap_list(op_obj)
-        return any(item in val_list for item in ref_list)
+        refs = ConditionOperators._unwrap_list(ref_list)
+        return any(item in val_list for item in refs)
 
     @staticmethod
     @_register
     def contains_all(op_obj, ref_list):
         """Topic (list) contains ALL of Reference (list)"""
         val_list = ConditionOperators._unwrap_list(op_obj)
-        return all(item in val_list for item in ref_list)
+        refs = ConditionOperators._unwrap_list(ref_list)
+        return all(item in val_list for item in refs)
 
     @staticmethod
     @_register
     def not_contains_any(op_obj, ref_list):
         """Topic (list) contains NONE of Reference (list)"""
         val_list = ConditionOperators._unwrap_list(op_obj)
-        return not any(item in val_list for item in ref_list)
+        refs = ConditionOperators._unwrap_list(ref_list)
+        return not any(item in val_list for item in refs)
 
     @staticmethod
     @_register
     def not_contains_all(op_obj, ref_list):
         """Topic (list) does MISSING at least one of Reference (list)"""
         val_list = ConditionOperators._unwrap_list(op_obj)
-        return not all(item in val_list for item in ref_list)
+        refs = ConditionOperators._unwrap_list(ref_list)
+        return not all(item in val_list for item in refs)
 
 
 class MsgConditionBuilder:

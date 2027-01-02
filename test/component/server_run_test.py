@@ -85,13 +85,18 @@ class CountingComponent(BaseComponent):
         count = int(goal_handle.request.target_frame)
         started_goals.append(count)
         result = LookupTransform.Result()
+        result.error.error_string = str(count)
         for _ in range(count):
             if goal_handle.is_cancel_requested:
                 goal_handle.canceled()
-                return result
+                break
             time.sleep(0.05)
-        goal_handle.succeed()
-        return result
+        else:
+            goal_handle.succeed()
+        # Cleaning up, with the goal over and its result not returned yet
+        time.sleep(0.05)
+        # A count of 0 stands for a component that returns no result
+        return result if count else None
 
 
 @pytest.mark.launch_test
@@ -232,6 +237,27 @@ class TestActionServer(unittest.TestCase):
 
         # Once canceled, the server takes the next goal
         assert self.wait(self.send(2)).status == GoalStatus.STATUS_SUCCEEDED
+
+    def test_the_client_gets_the_result_the_callback_returns(self):
+        """Not the empty one rclpy 7.1.8 and 7.1.9 send when the goal ends"""
+        done = self.wait(self.send(3))
+        assert done.status == GoalStatus.STATUS_SUCCEEDED
+        assert done.result.error.error_string == "3"
+
+        canceled = self.send(201)
+        self.wait_until_started(201)
+        assert self.cancel_ongoing().success
+        canceled = self.wait(canceled)
+        assert canceled.status == GoalStatus.STATUS_CANCELED
+        assert canceled.result.error.error_string == "201"
+
+    def test_a_callback_that_returns_nothing_still_answers_the_client(self):
+        done = self.wait(self.send(0))
+        assert done.status == GoalStatus.STATUS_SUCCEEDED
+        assert done.result == LookupTransform.Result()
+
+        # The server is still there for the next goal
+        assert self.wait(self.send(4)).result.error.error_string == "4"
 
     def test_cancelling_twice_says_the_goal_is_already_stopping(self):
         """Between a goal being cancelled and its callback returning, the server

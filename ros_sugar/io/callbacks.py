@@ -1317,9 +1317,8 @@ class OccupancyGridCallback(GenericCallback):
     def _get_ui_content(self, **_) -> Optional[Dict]:
         """Get UI content for an occupancy grid.
 
-        Returns only what a map renderer needs -- frame, metadata (resolution,
-        size, origin) and the occupancy data (base64-encoded int8) -- not a
-        rendered image and not the unused header/stamp fields.
+        Returns the frame, the metadata (resolution, size, origin) and the
+        int8 cells as bytes, row by row from the grid's origin.
         """
         if not self.msg:
             return None
@@ -1334,7 +1333,7 @@ class OccupancyGridCallback(GenericCallback):
         return {
             "frame_id": self.frame_id,
             **self._get_output(get_metadata=True),
-            "data": base64.b64encode(raw_bytes).decode("ascii"),
+            "data": raw_bytes,
         }
 
 

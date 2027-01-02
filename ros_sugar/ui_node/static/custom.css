@@ -330,8 +330,8 @@ body {
     max-height: 90vh !important;
 }
 
-/* Ensure map takes full space when in fullscreen */
-.fullscreen-overlay [name="map-canvas"],
+/* Ensure images take full space when in fullscreen
+   (a map sizes itself to the window) */
 .fullscreen-overlay img {
     width: auto !important;
     height: 100% !important;

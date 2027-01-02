@@ -106,6 +106,9 @@ class UINode(BaseComponent):
         self._ros_service_clients: Dict[str, ServiceClientHandler] = {}
         self._ros_action_clients: Dict[str, ActionClientHandler] = {}
 
+        # The components of the recipe and their topics, set on launch
+        self.system_info: Optional[Dict] = None
+
         # Memoized UI content per output topic: name -> (source msg, ui content).
         # Computed lazily from the topic's callback only when a client
         # consumes it.
@@ -655,7 +658,7 @@ class UINode(BaseComponent):
             ) from e
         self._stamp_unset_headers(msg)
         publisher._publisher.publish(msg)
-        return self.count_subscribers(topic_name)
+        return publisher._publisher.get_subscription_count()
 
     def publish_audio(self, topic_name: str, audio_b64: str) -> int:
         """Publish base64-encoded audio to a declared Audio input topic.
@@ -669,7 +672,7 @@ class UINode(BaseComponent):
         if publisher is None or publisher._publisher is None:
             raise RuntimeError(f"Publisher for input topic '{topic_name}' is not ready")
         publisher.publish(output=audio_b64)
-        return self.count_subscribers(topic_name)
+        return publisher._publisher.get_subscription_count()
 
     def _execution_step(self):
         """

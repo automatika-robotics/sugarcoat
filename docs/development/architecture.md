@@ -48,7 +48,7 @@ BaseComponent(
 )
 ```
 
-A component is a plain Python object until its ROS node is initialized. The `Launcher` constructs components in the launcher process, then either initializes the node in a thread of that process or serializes the component's construction arguments (config, topics, events, fallbacks, plugins) into the command line of a separate process, where `executable_main` rebuilds it. Recipe-level knobs that are not part of the config live directly on the component, such as `launch_prefix`, a command prefix (`taskset`, `nice`, `chrt`, a profiler) applied to the component's process under multiprocess launch.
+A component is a plain Python object until its ROS node is initialized. The `Launcher` constructs components in the launcher process, then either initializes the node in a thread of that process or serializes the component's construction arguments (config, topics, events, fallbacks, plugins) into the command line of a separate process, where `executable_main` rebuilds it. Recipe-level knobs that are not part of the config live directly on the component, such as `cpus`, the cores the component's process runs on, and `launch_prefix`, a command prefix (`nice`, `chrt`, a profiler) applied to that process, both under multiprocess launch.
 
 ### Monitor
 
@@ -220,11 +220,11 @@ The `Launcher` supports two execution modes, chosen per `add_pkg` call:
 
 ### Multi-Threaded
 
-All components run in the same process. Each component gets its own callback group. The `Launcher` uses a `MultiThreadedExecutor` to spin all nodes concurrently. This is simpler but shares a single fault domain. Plugin feedback uses an in-process bus, and a `launch_prefix` set on such a component has no effect (the launcher warns).
+All components run in the same process. Each component gets its own callback group. The `Launcher` uses a `MultiThreadedExecutor` to spin all nodes concurrently. This is simpler but shares a single fault domain. Plugin feedback uses an in-process bus, and `cpus` or a `launch_prefix` set on such a component has no effect (the launcher warns).
 
 ### Multi-Process
 
-Each component is launched as a separate ROS 2 process via `ExecuteProcess`. The `Launcher` communicates with components through ROS services and the `Monitor`'s topic subscriptions. This provides process isolation -- a crash in one component does not bring down the others, and `on_process_fail` can respawn it. Plugin feedback uses a socket bus with the shared-memory fast path for large messages, and `launch_prefix` applies.
+Each component is launched as a separate ROS 2 process via `ExecuteProcess`. The `Launcher` communicates with components through ROS services and the `Monitor`'s topic subscriptions. This provides process isolation -- a crash in one component does not bring down the others, and `on_process_fail` can respawn it. Plugin feedback uses a socket bus with the shared-memory fast path for large messages, and `cpus` and `launch_prefix` apply.
 
 External nodes added with `add_ros_node`, launch files included with `include_launch_file`, and driver processes declared by plugins always run in their own processes, in either mode.
 

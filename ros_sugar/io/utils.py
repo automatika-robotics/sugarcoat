@@ -13,6 +13,7 @@ from rclpy.logging import get_logger
 from rosidl_runtime_py.convert import message_to_ordereddict
 import std_msgs.msg as std_msg
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import CompressedImage
 
 import msgpack_numpy as m_pack
 
@@ -90,6 +91,15 @@ IMAGE_ENCODINGS: Dict[str, Tuple[type, int]] = {
     "64fc3": (np.float64, 3),
     "64fc4": (np.float64, 4),
     "yuv422": (np.uint8, 2),
+}
+
+# cv2 conversion to BGR of each image encoding that is compressed to JPEG
+JPEG_ENCODINGS: Dict[str, Optional[int]] = {
+    "bgr8": None,
+    "mono8": None,
+    "rgb8": cv2.COLOR_RGB2BGR,
+    "bgra8": cv2.COLOR_BGRA2BGR,
+    "rgba8": cv2.COLOR_RGBA2BGR,
 }
 
 
@@ -351,19 +361,8 @@ def read_compressed_image(img, parsed_fmt: Dict, prefer_rgb: bool = True) -> np.
             if cv_im is None:
                 raise ValueError("Failed to decode JPEG color image")
 
-            # Decide whether to convert to RGB:
-            convert_to_rgb = False
-            if comp_pixfmt:
-                # If compressed pixfmt explicitly says 'rgb8' or 'rgb16' -> convert to RGB
-                if comp_pixfmt.startswith("rgb"):
-                    convert_to_rgb = True
-                elif comp_pixfmt.startswith("bgr"):
-                    convert_to_rgb = False
-            else:
-                # fallback: user preference
-                convert_to_rgb = bool(prefer_rgb)
-
-            if convert_to_rgb:
+            # Convert the decoded BGR picture to RGB
+            if prefer_rgb:
                 cv_im = cv2.cvtColor(cv_im, cv2.COLOR_BGR2RGB)
             return cv_im
 
@@ -385,6 +384,44 @@ def read_compressed_image(img, parsed_fmt: Dict, prefer_rgb: bool = True) -> np.
                 # BGRA -> RGBA
                 cv_im = cv2.cvtColor(cv_im, cv2.COLOR_BGRA2RGBA)
         return cv_im
+
+
+def compress_image(img, quality: int) -> CompressedImage:
+    """
+    Compresses a ROS sensor_msgs/Image into a JPEG sensor_msgs/CompressedImage,
+    with the header of the image and the format of the ROS compressed image transport.
+
+    :param img: Image in one of `JPEG_ENCODINGS`
+    :param quality: JPEG quality, 1 to 100
+    :returns: The compressed image
+    :raises ValueError if JPEG cannot hold the encoding of the image
+    """
+    encoding = img.encoding.lower()
+    if encoding not in JPEG_ENCODINGS:
+        raise ValueError(f"Unsupported encoding for JPEG: {img.encoding}")
+    num_channels = IMAGE_ENCODINGS[encoding][1]
+
+    # View the pixels without the padding of their rows
+    np_arr = np.frombuffer(img.data, dtype=np.uint8).reshape(img.height, img.step)
+    np_arr = np_arr[:, : img.width * num_channels]
+    np_arr = np_arr.reshape(img.height, img.width, num_channels)
+
+    conversion = JPEG_ENCODINGS[encoding]
+    if conversion is not None:
+        np_arr = cv2.cvtColor(np_arr, conversion)
+
+    result, buffer = cv2.imencode(
+        ".jpg", np_arr, [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+    )
+    if not result:
+        raise ValueError("Failed to encode image to JPEG format")
+
+    msg = CompressedImage()
+    msg.header = img.header
+    target = "mono8" if num_channels == 1 else "bgr8"
+    msg.format = f"{img.encoding}; jpeg compressed {target}"
+    msg.data = bytes_to_array(buffer.tobytes())
+    return msg
 
 
 def _np_quaternion_multiply(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:

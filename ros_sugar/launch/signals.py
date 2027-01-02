@@ -1,4 +1,4 @@
-"""SIGTERM for the launcher.
+"""SIGTERM and SIGINT for the launcher.
 
 ROS launch before 3.10 registers a SIGTERM handler that cancels its run and
 orphans the processes, and never installs a Python-level handler for the
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import signal
 import threading
+import time
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -20,6 +21,9 @@ from launch import LaunchService
 from launch.utilities.signal_management import AsyncSafeSignalManager
 
 from . import logger
+
+# Seconds in which a second SIGINT is a repeat of the first
+SIGINT_REPEAT = 1.0
 
 
 def launch_handles_sigterm() -> bool:
@@ -71,4 +75,37 @@ def sigterm_shuts_down(launch_service: LaunchService) -> Iterator[None]:
         AsyncSafeSignalManager.handle = original_handle
 
 
-__all__ = ["launch_handles_sigterm", "sigterm_shuts_down"]
+@contextmanager
+def sigint_raises_once() -> Iterator[None]:
+    """Keep a repeat of a SIGINT from raising a second ``KeyboardInterrupt``.
+
+    launch takes the signal through its manager and ignores the exception. A
+    second exception can land in the handling of the first, which leaves the
+    launch running.
+    """
+    if (
+        signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+
+    raised_at = None
+
+    def raise_once(signum, frame):
+        nonlocal raised_at
+        now = time.monotonic()
+        # Raise nothing for a repeat of the signal just raised
+        if raised_at is not None and now - raised_at < SIGINT_REPEAT:
+            return
+        raised_at = now
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, raise_once)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+__all__ = ["launch_handles_sigterm", "sigint_raises_once", "sigterm_shuts_down"]

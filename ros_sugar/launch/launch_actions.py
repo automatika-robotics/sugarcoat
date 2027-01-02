@@ -1,3 +1,4 @@
+import os
 import threading
 from functools import partial
 from typing import List, Optional, Union
@@ -154,7 +155,10 @@ class ComponentLaunchAction(NodeLaunchAction):
             self.__ros_node.start()
 
         # Get a multi-threaded executor
-        self.__ros_executor = MultiThreadedExecutor(context=self.__ros_context)
+        # NOTE: rclpy sizes the pool from the cores the process may run on
+        self.__ros_executor = MultiThreadedExecutor(
+            num_threads=os.cpu_count(), context=self.__ros_context
+        )
         self.__is_running = True
 
         context.extend_globals({f"{self.name}": self.__ros_node})

@@ -171,6 +171,9 @@ class RegisteredAction(BaseAttrs):
         Needed because a server's name is not derivable from the reference
     :param in_process: False when the owner runs as its own process, which is
         the case a caller cannot reach by holding the object
+    :param fallback: True for a method its component declares with
+        ``@component_fallback``. It is meant for recovery, so a caller that
+        offers the actions to a planner or to a person can leave it out
     """
 
     ref: str = field()
@@ -178,13 +181,14 @@ class RegisteredAction(BaseAttrs):
     name: str = field()
     kind: str = field()
     description: str = field(default="")
-    # dict, not Dict: BaseAttrs.from_dict finds no type to check a bare Dict
+    # NOTE: dict, not Dict: BaseAttrs.from_dict finds no type to check a bare Dict
     # against, and refuses any value
     schema: Optional[dict] = field(default=None)
     signature: str = field(default="(...)")
     interface_type: Optional[str] = field(default=None)
     server_name: Optional[str] = field(default=None)
     in_process: bool = field(default=True)
+    fallback: bool = field(default=False)
 
 
 @define(kw_only=True)
@@ -599,6 +603,7 @@ class SystemActionRegistry:
                     schema=_schema(method),
                     signature=_signature(method),
                     in_process=in_process,
+                    fallback=name in fallbacks,
                 )
             )
 

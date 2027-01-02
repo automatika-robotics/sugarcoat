@@ -93,6 +93,29 @@ class Publisher:
                 output = pre_output
         return output
 
+    def _to_msg(self, output, frame_id: Optional[str] = None, **kwargs) -> Any:
+        """Convert a prepared output to the ROS message of the topic, with its
+        header filled
+
+        :return: The message, or None when the output cannot be converted
+        :rtype: Any
+        """
+        msg = self.output_topic.msg_type.convert(output, **kwargs)
+        if msg:
+            if frame_id and not hasattr(msg, "header"):
+                get_logger(self.node_name).debug(
+                    f"Cannot add a header to non-stamped message of type '{type(msg)}'"
+                )
+            elif hasattr(msg, "header"):
+                # Fill the message's own header, so a frame set by convert is kept
+                if frame_id:
+                    msg.header.frame_id = frame_id
+                # Add stamp if not set by convert
+                if kwargs.get("stamp") is None:
+                    clock = self._clock or Clock(clock_type=ClockType.ROS_TIME)
+                    msg.header.stamp = clock.now().to_msg()
+        return msg
+
     def publish(
         self,
         output,
@@ -117,18 +140,6 @@ class Publisher:
                 f"No valid output found for topic {self.output_topic.name}.. Skipping message publishing"
             )
             return
-        msg = self.output_topic.msg_type.convert(output, **kwargs)
+        msg = self._to_msg(output, frame_id, **kwargs)
         if msg:
-            if frame_id and not hasattr(msg, "header"):
-                get_logger(self.node_name).debug(
-                    f"Cannot add a header to non-stamped message of type '{type(msg)}'"
-                )
-            elif hasattr(msg, "header"):
-                # Fill the message's own header, so a frame set by convert is kept
-                if frame_id:
-                    msg.header.frame_id = frame_id
-                # A stamp asked for explicitly was already set by convert
-                if kwargs.get("stamp") is None:
-                    clock = self._clock or Clock(clock_type=ClockType.ROS_TIME)
-                    msg.header.stamp = clock.now().to_msg()
             self._publisher.publish(msg)

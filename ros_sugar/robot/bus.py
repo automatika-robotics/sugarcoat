@@ -9,6 +9,7 @@ The bus carries **bytes only**; callers serialize ROS messages with
 The bus is symmetric. Either side may ``publish`` or ``subscribe``.
 """
 
+import queue
 import secrets
 import socket
 import threading
@@ -28,6 +29,10 @@ from ..io.ipc import (
 # Frame ops
 _OP_SUB = 1
 _OP_PUB = 2
+# Sub op for clients that the HOST never waits for
+_OP_BEST_EFFORT = 3
+# Frames kept for a best effort client that is slow to read
+_BEST_EFFORT_QUEUE = 256
 
 LOGGER_NAME = "robot_plugin"
 
@@ -135,10 +140,17 @@ class SocketFeedbackBus(FeedbackBus):
     The HOST calls `start`, which binds an abstract-namespace Unix socket and
     exposes its name via `endpoint`. Each component process constructs a
     ``SocketFeedbackBus`` with that endpoint and calls `connect`.
+
+    A client that connects with ``best_effort`` is never waited for.
+    A thread of its own sends it what is published mimicking best effort a
+    subscriber in ROS does. Used for clients that the robot must not wait for.
     """
 
-    def __init__(self, endpoint: Optional[str] = None) -> None:
+    def __init__(
+        self, endpoint: Optional[str] = None, best_effort: bool = False
+    ) -> None:
         self._endpoint = endpoint
+        self._best_effort = best_effort
         self._is_server = False
         # server state
         self._server_sock: Optional[socket.socket] = None
@@ -147,6 +159,10 @@ class SocketFeedbackBus(FeedbackBus):
         # Per-connection send lock. ``sendall`` is not atomic across threads
         # One lock per connection so a slow client can't stall fan-out to rest
         self._conn_send_locks: Dict[socket.socket, threading.Lock] = {}
+        # Frames still to send to each best effort connection
+        self._outboxes: Dict[socket.socket, queue.SimpleQueue] = {}
+        # Frames lost to best effort connections
+        self._lost = 0
         # client state
         self._client_sock: Optional[socket.socket] = None
         # Serializes writes on the single client socket
@@ -211,15 +227,48 @@ class SocketFeedbackBus(FeedbackBus):
             elif op == _OP_PUB:
                 # relay to everyone subscribed except the originating connection
                 self._fan_out(channel, data, exclude=conn)
+            elif op == _OP_BEST_EFFORT:
+                outbox: queue.SimpleQueue = queue.SimpleQueue()
+                with self._lock:
+                    self._outboxes[conn] = outbox
+                t = threading.Thread(
+                    target=self._best_effort_send_loop,
+                    args=(conn, outbox),
+                    name="feedback-bus-best-effort",
+                    daemon=True,
+                )
+                t.start()
+                self._threads.append(t)
         with self._lock:
             if conn in self._conns:
                 self._conns.remove(conn)
             self._conn_subs.pop(conn, None)
             self._conn_send_locks.pop(conn, None)
+            self._outboxes.pop(conn, None)
         try:
             conn.close()
         except OSError:
             pass
+
+    def _best_effort_send_loop(
+        self, conn: socket.socket, outbox: queue.SimpleQueue
+    ) -> None:
+        """Sends a best effort connection its frames, and waits for it in place of
+        those who publish"""
+        # End with the bus or with the connection
+        while not self._stop.is_set() and conn.fileno() != -1:
+            try:
+                unsent = memoryview(outbox.get(timeout=0.5))  # arbitrary 0.5 sec read wait
+            except queue.Empty:
+                continue
+            # Send the whole frame, however long the client takes to read it
+            while unsent and not self._stop.is_set():
+                try:
+                    unsent = unsent[conn.send(unsent) :]
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
 
     def _fan_out(
         self, channel: str, data: bytes, exclude: Optional[socket.socket] = None
@@ -231,7 +280,7 @@ class SocketFeedbackBus(FeedbackBus):
             # Snapshot each target with its send lock so the actual (blocking)
             # sends happen outside ``_lock``, serialized per connection.
             targets = [
-                (c, self._conn_send_locks[c])
+                (c, self._conn_send_locks[c], self._outboxes.get(c))
                 for c, chans in self._conn_subs.items()
                 if channel in chans and c is not exclude and c in self._conn_send_locks
             ]
@@ -243,12 +292,27 @@ class SocketFeedbackBus(FeedbackBus):
                     f"Feedback handler for '{channel}' raised: {e}"
                 )
         frame = encode_frame(_OP_PUB, channel, data)
-        for conn, send_lock in targets:
-            try:
-                with send_lock:
-                    conn.sendall(frame)
-            except OSError:
-                pass
+        for conn, send_lock, outbox in targets:
+            if outbox is None:
+                try:
+                    with send_lock:
+                        conn.sendall(frame)
+                except OSError:
+                    pass
+                continue
+            # Leave the frame to the thread of a best effort connection
+            if outbox.qsize() < _BEST_EFFORT_QUEUE:
+                outbox.put(frame)
+                continue
+            # Count a frame lost that the thread is too far behind to take
+            with self._lock:
+                self._lost += 1
+                first = self._lost == 1
+            if first:
+                get_logger(LOGGER_NAME).warning(
+                    "A best effort client of the plugin bus, as a recorder is, "
+                    "does not read fast enough: losing its messages"
+                )
 
     # CLIENT side
     def connect(self) -> None:  # noqa: D102
@@ -258,6 +322,9 @@ class SocketFeedbackBus(FeedbackBus):
         self._client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._client_sock.connect(abstract_addr(self._endpoint))
         self._client_sock.settimeout(0.5)
+        # Ask the HOST never to wait for best effort client
+        if self._best_effort:
+            self._client_sock.sendall(encode_frame(_OP_BEST_EFFORT, "", b""))
         self._stop.clear()
         t = threading.Thread(
             target=self._client_recv_loop, name="feedback-bus-client", daemon=True
@@ -330,9 +397,15 @@ class SocketFeedbackBus(FeedbackBus):
         self._conns.clear()
         self._conn_subs.clear()
         self._conn_send_locks.clear()
+        self._outboxes.clear()
         self._local_subs.clear()
         self._server_sock = None
         self._client_sock = None
+        if self._lost:
+            get_logger(LOGGER_NAME).warning(
+                f"Lost {self._lost} messages of best effort clients in all"
+            )
+            self._lost = 0
 
 
 __all__ = [

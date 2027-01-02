@@ -55,6 +55,10 @@ class VendorMapping(BaseAttrs):
     :param stop_retries: How many extra times to re-issue ``stop`` if the map
         has not appeared. Only for vendors that document stop as safe to repeat
         and sometimes needing it; the default of 0 issues it once.
+    :param environments: Arguments appended to ``start`` for where the map is
+        made, keyed ``"indoor"`` and ``"outdoor"``: ``{"indoor": ["-i"],
+        "outdoor": ["-o"]}``. Empty when the vendor's tool has no such
+        setting; the operator is then not asked.
     :param store: Directory holding every map on the robot.
     :param grid: Occupancy-grid YAML filename inside a map directory. The
         default is the ROS ``map_server`` convention, which is also what
@@ -67,7 +71,8 @@ class VendorMapping(BaseAttrs):
         not take effect.
     :param export: Package a map for copying off the robot. Vendors commonly
         only package the *active* map and take no argument, so ``{name}`` and
-        ``{path}`` are optional here.
+        ``{path}`` are optional here. ``{dest}`` is substituted with the
+        directory the archive is to be written to, for a tool that takes one.
     :param export_dir: Where ``export`` leaves the archive, when the vendor
         chooses the path itself. Empty means unknown, and the caller reports
         only that the command ran.
@@ -78,14 +83,10 @@ class VendorMapping(BaseAttrs):
         command, in which case the map directory is removed directly.
     :param active_link: Name of the symlink in ``store`` pointing at the
         active map.
-    :param requires_root: Whether any command here escalates privilege. Purely
-        a capability hint: the dashboard cannot drive such a provider, because
-        its daemon has no terminal for a password prompt, so it directs the
-        operator to the CLI instead. It does *not* shape the commands --
-        escalation belongs in the argv, because it is per-verb. DEEP Robotics,
-        for instance, documents ``sudo`` on ``mapping`` and ``apply`` but not
-        on ``pack``, and prefixing it anyway would leave a root-owned archive
-        the operator cannot delete.
+    :param requires_root: Whether any command here escalates privilege. Left
+        unset, it is true when a declared command starts with ``sudo``; set it
+        only for a tool that escalates by itself. It does *not* shape the
+        commands -- escalation belongs in the argv, because it is per-verb.
     :param host: ``"local"`` when the commands run on the machine EMOS is
         installed on, otherwise ``"ssh://user@host"``.
     :param area_limit_m: Largest square area the vendor supports, in metres,
@@ -95,6 +96,7 @@ class VendorMapping(BaseAttrs):
     start: List[str] = field()
     stop: List[str] = field()
     stop_retries: int = field(default=0)
+    environments: Dict[str, List[str]] = field(factory=dict)
     store: str = field()
     grid: str = field(default="occ_grid.yaml")
     cloud: str = field(default="full_cloud.pcd")
@@ -105,9 +107,22 @@ class VendorMapping(BaseAttrs):
     import_: Optional[List[str]] = field(default=None)
     remove: Optional[List[str]] = field(default=None)
     active_link: str = field(default="active")
-    requires_root: bool = field(default=True)
+    requires_root: Optional[bool] = field(default=None)
     host: str = field(default="local")
     area_limit_m: Optional[float] = field(default=None)
+
+    def __attrs_post_init__(self) -> None:
+        if self.requires_root is None:
+            commands = (
+                self.start,
+                self.stop,
+                self.apply,
+                self.after_apply,
+                self.export,
+                self.import_,
+                self.remove,
+            )
+            self.requires_root = any(cmd and cmd[0] == "sudo" for cmd in commands)
 
     def active_grid_path(self) -> Optional[str]:
         """Absolute path of the active map's occupancy-grid YAML, or ``None``.

@@ -7,10 +7,13 @@ from threading import Event as ThreadingEvent
 import launch_testing
 import launch_testing.actions
 import launch_testing.markers
+import numpy as np
 import pytest
 
-from std_msgs.msg import Float32
+from automatika_ros_sugar.msg import ComponentStatus
+from std_msgs.msg import Float32, Float32MultiArray
 from ros_sugar.core import BaseComponent, Event
+from ros_sugar.condition import Condition
 from ros_sugar.core.event import EventBlackboardEntry
 from ros_sugar import Launcher
 from ros_sugar.io import Topic
@@ -325,6 +328,43 @@ class TestRisingEdge(unittest.TestCase):
         event.reset()
         event.check_action_condition({})
         assert event.trigger
+
+
+class TestListConditions(unittest.TestCase):
+    """What the list operators compare a list field with"""
+
+    def _fires(self, condition, msg) -> bool:
+        event = Event(condition)
+        event.check_condition({
+            condition.topic_name: EventBlackboardEntry(msg=msg, timestamp=time.time())
+        })
+        return event.trigger
+
+    def test_a_single_value_is_compared_as_one_entry(self):
+        """A condition read from JSON, as Cortex sends it, can hold a text in
+        place of a list. It is one entry, not its letters"""
+        topic = Topic(name="list_condition_status", msg_type="ComponentStatus")
+        failed = topic.msg.src_components
+        msg = ComponentStatus(src_components=["planner", "camera"])
+        for value, present in (("camera", True), ("lidar", False)):
+            for build, expected in (
+                (failed.contains_any, present),
+                (failed.contains_all, present),
+                (failed.not_contains_any, not present),
+                (failed.not_contains_all, not present),
+            ):
+                for reference in ([value], value):
+                    with self.subTest(build.__name__, reference=reference):
+                        spec = {**build([value]).to_dict(), "ref_value": reference}
+                        condition = Condition.from_dict(spec)
+                        assert self._fires(condition, msg) is expected
+
+    def test_an_array_is_compared_by_its_entries(self):
+        topic = Topic(name="list_condition_readings", msg_type="Float32MultiArray")
+        readings = topic.msg.data
+        msg = Float32MultiArray(data=[1.0, 2.0])
+        assert self._fires(readings.contains_any(np.array([2.0, 9.0])), msg)
+        assert not self._fires(readings.contains_all(np.array([2.0, 9.0])), msg)
 
 
 class TestEventTravels(unittest.TestCase):
